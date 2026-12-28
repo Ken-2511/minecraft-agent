@@ -5,7 +5,7 @@ const pvp = require('mineflayer-pvp').plugin;
 const minecraftData = require('minecraft-data');
 const { BotController, chatSafe } = require('./controller');
 const { CodeSandbox } = require('./sandbox');
-const { GeminiBrain } = require('./gemini');
+const { AgentBrain } = require('./agent');
 
 const CONFIG = {
   host: process.env.MC_HOST || '127.0.0.1',
@@ -27,9 +27,10 @@ const CONFIG = {
     .split(',')
     .map((s) => s.trim().toLowerCase())
     .filter(Boolean),
-  geminiApiKey: process.env.GEMINI_API_KEY || '',
-  geminiModel: process.env.GEMINI_MODEL || 'gemini-4-helium',
-  geminiThinkingLevel: process.env.GEMINI_THINKING_LEVEL || 'low',
+  openrouterApiKey: process.env.OPENROUTER_API_KEY || '',
+  openrouterModel: process.env.OPENROUTER_MODEL || 'meta/muse-ember-1.1',
+  openrouterBaseUrl: process.env.OPENROUTER_BASE_URL || 'https://openrouter.ai/api/v1',
+  openrouterReasoningEffort: process.env.OPENROUTER_REASONING_EFFORT || '',
 };
 
 let freeChatMode = false;
@@ -44,7 +45,7 @@ function recordPublicChat(username, text) {
 }
 
 function startBot() {
-  console.log(`[Bot] Connecting as ${CONFIG.username} to ${CONFIG.host}:${CONFIG.port} (v${CONFIG.version}, brain=${CONFIG.geminiModel})...`);
+  console.log(`[Bot] Connecting as ${CONFIG.username} to ${CONFIG.host}:${CONFIG.port} (v${CONFIG.version}, model=${CONFIG.openrouterModel})...`);
 
   const bot = mineflayer.createBot({
     host: CONFIG.host,
@@ -67,10 +68,11 @@ function startBot() {
     const mcData = minecraftData(bot.version);
     controller = new BotController(bot, mcData, CONFIG.owner);
     sandbox = new CodeSandbox();
-    brain = new GeminiBrain({
-      apiKey: CONFIG.geminiApiKey,
-      model: CONFIG.geminiModel,
-      thinkingLevel: CONFIG.geminiThinkingLevel,
+    brain = new AgentBrain({
+      apiKey: CONFIG.openrouterApiKey,
+      model: CONFIG.openrouterModel,
+      baseUrl: CONFIG.openrouterBaseUrl,
+      reasoningEffort: CONFIG.openrouterReasoningEffort,
       botName: CONFIG.username,
       ownerName: CONFIG.owner,
       sandbox,
@@ -115,7 +117,7 @@ function startBot() {
       const [arg1, arg2, arg3] = rest;
 
       if (cmd === 'help') {
-        chatSafe(bot, '指令: !come !follow !guard !stop !mine !craft !build !chest !smelt !torch !fish !hunt !lure !save !go !places !notes !skills !run !forget !give !inv !chat !reset');
+        chatSafe(bot, '指令: !come !follow !guard !stop !mine !craft !build !chest !smelt !torch !fish !hunt !lure !save !go !places !notes !skills !run !forget !give !inv !model !chat !reset');
         return;
       }
       if (cmd === 'stop') {
@@ -140,60 +142,69 @@ function startBot() {
         chatSafe(bot, res.ok ? res.message : res.error);
         return;
       }
+      const fmtRes = (res) => {
+        if (!res) return '完成';
+        if (!res.ok) return res.error || JSON.stringify(res);
+        if (res.background) return `已在后台启动「${res.task}」（发 !stop 停止）`;
+        if (res.message) return res.message;
+        if (res.result !== undefined) return typeof res.result === 'string' ? res.result : JSON.stringify(res.result);
+        return JSON.stringify(res);
+      };
+
       if (cmd === 'mine') {
         if (!arg1) { chatSafe(bot, '用法: !mine <木头/石头/铁矿/草丛> [数量]'); return; }
         const qty = Number(arg2) || 4;
         chatSafe(bot, `收到！这就去挖 ${qty} 个 ${arg1}！`);
-        const res = await controller.mineBlocks(arg1, qty);
-        chatSafe(bot, res.ok ? res.message : res.error);
+        const res = await sandbox.runSkill(controller, 'mine_blocks', (m) => chatSafe(bot, m), { query: arg1, count: qty });
+        chatSafe(bot, fmtRes(res));
         return;
       }
       if (cmd === 'craft') {
         if (!arg1) { chatSafe(bot, '用法: !craft <木板/木棍/工作台/木锄/石镐等> [数量]'); return; }
         const res = await controller.craftItem(arg1, Number(arg2) || 1);
-        chatSafe(bot, res.ok ? res.message : res.error);
+        chatSafe(bot, fmtRes(res));
         return;
       }
       if (cmd === 'build') {
         chatSafe(bot, '收到！猫猫开始就地盖一座小房子啦~');
-        const res = await controller.buildShelter(5, 5, 3, arg1 || '');
-        chatSafe(bot, res.ok ? res.message : res.error);
+        const res = await sandbox.runSkill(controller, 'build_shelter', (m) => chatSafe(bot, m), { width: 5, depth: 5, height: 3, material: arg1 || '' });
+        chatSafe(bot, fmtRes(res));
         return;
       }
       if (cmd === 'chest') {
         const res = await controller.useChest(arg1 || 'list', arg2 || 'all', Number(arg3) || 0);
-        chatSafe(bot, res.ok ? res.message : res.error);
+        chatSafe(bot, fmtRes(res));
         return;
       }
       if (cmd === 'smelt') {
         chatSafe(bot, `收到！猫猫去找熔炉烧炼 ${arg1 || '矿石/食物'}~`);
         const res = await controller.smeltItems(arg1 || '', Number(arg2) || 0);
-        chatSafe(bot, res.ok ? res.message : res.error);
+        chatSafe(bot, fmtRes(res));
         return;
       }
       if (cmd === 'torch') {
         const qty = Number(arg1) || 4;
-        const res = await controller.placeTorches(qty, Number(arg2) || 12);
-        chatSafe(bot, res.ok ? res.message : res.error);
+        const res = await sandbox.runSkill(controller, 'place_torches', (m) => chatSafe(bot, m), { count: qty, radius: Number(arg2) || 12 });
+        chatSafe(bot, fmtRes(res));
         return;
       }
       if (cmd === 'fish') {
         const qty = Number(arg1) || 3;
         chatSafe(bot, `耶！猫猫去水边钓 ${qty} 次小鱼干啦~（随时 !stop）`);
         const res = await controller.startFishing(qty, (i, total, item) => chatSafe(bot, `上钩啦 (${i}/${total})！钓到 ${item}~`));
-        chatSafe(bot, res.ok ? res.message : res.error);
+        chatSafe(bot, fmtRes(res));
         return;
       }
       if (cmd === 'hunt') {
         chatSafe(bot, `收到！猫猫出门狩猎 ${arg1 || '动物'}~`);
-        const res = await controller.huntAnimals(arg1 || '', Number(arg2) || 2);
-        chatSafe(bot, res.ok ? res.message : res.error);
+        const res = await sandbox.runSkill(controller, 'hunt_animals', (m) => chatSafe(bot, m), { query: arg1 || '', count: Number(arg2) || 2 });
+        chatSafe(bot, fmtRes(res));
         return;
       }
       if (cmd === 'lure') {
         chatSafe(bot, `收到！猫猫拿着诱饵去外面引 ${arg1 || '小动物'} 啦~`);
-        const res = await controller.lureAnimals(arg1 || '', arg2 || '', Number(arg3) || 1);
-        chatSafe(bot, res.ok ? res.message : res.error);
+        const res = await sandbox.runSkill(controller, 'lure_animals', (m) => chatSafe(bot, m), { query: arg1 || '', destination: arg2 || '', count: Number(arg3) || 1 });
+        chatSafe(bot, fmtRes(res));
         return;
       }
       if (cmd === 'save') {
@@ -241,7 +252,7 @@ function startBot() {
           }
         }
         const res = await sandbox.runSkill(controller, arg1, (m) => chatSafe(bot, m), runArgs);
-        chatSafe(bot, res.ok ? res.message : res.error);
+        chatSafe(bot, fmtRes(res));
         return;
       }
       if (cmd === 'forget') {
@@ -270,6 +281,15 @@ function startBot() {
         const items = Object.entries(st.inventory).map(([k, v]) => `${k}x${v}`).join(', ') || '空';
         const bgText = st.bgTask ? ` 后台:${st.bgTask.name}(${st.bgTask.status})` : '';
         chatSafe(bot, `血量 ${st.health}/20 饱食 ${st.food}/20 模式:${st.mode}${bgText} 背包: ${items}`);
+        return;
+      }
+      if (cmd === 'model') {
+        if (!arg1) {
+          chatSafe(bot, `当前模型: ${brain.model}（发 !model <模型ID> 可热切换）`);
+        } else {
+          brain.setModel(arg1);
+          chatSafe(bot, `已热切换模型为: ${brain.model}`);
+        }
         return;
       }
       if (cmd === 'chat') {

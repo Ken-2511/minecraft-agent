@@ -1,7 +1,9 @@
 const { goals } = require('mineflayer-pathfinder');
-const { ITEM_ALIASES, resolveNames } = require('../aliases');
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const toIds = (q) => (Array.isArray(q) ? q : String(q || '').split(','))
+  .map((s) => String(s || '').trim().toLowerCase().replace(/^minecraft:/, ''))
+  .filter(Boolean);
 
 const FOOD_PRIORITY = [
   'golden_carrot', 'cooked_beef', 'cooked_porkchop', 'cooked_mutton',
@@ -38,8 +40,8 @@ module.exports = {
     }
 
     const q = String(itemQuery || 'all').trim().toLowerCase();
-    const isAll = ['all', '全部', '所有', '都给我', ''].includes(q);
-    const wantedNames = isAll ? null : new Set(resolveNames(itemQuery, ITEM_ALIASES, this.mcData.itemsByName));
+    const isAll = ['all', ''].includes(q);
+    const wantedNames = isAll ? null : new Set(toIds(itemQuery));
     const items = this.bot.inventory.items();
 
     let remaining = Number(count) > 0 ? Number(count) : Infinity;
@@ -47,7 +49,7 @@ module.exports = {
 
     for (const item of items) {
       if (remaining <= 0) break;
-      if (isAll || wantedNames.has(item.name) || item.name.includes(q)) {
+      if (isAll || wantedNames.has(item.name)) {
         const dropQty = Math.min(item.count, remaining);
         try {
           if (dropQty === item.count) await this.bot.tossStack(item);
@@ -86,15 +88,15 @@ module.exports = {
       }
 
       const q = String(itemQuery || 'all').trim().toLowerCase();
-      const isAll = ['all', '全部', '所有', ''].includes(q);
-      const wanted = isAll ? null : new Set(resolveNames(itemQuery, ITEM_ALIASES, this.mcData.itemsByName));
+      const isAll = ['all', ''].includes(q);
+      const wanted = isAll ? null : new Set(toIds(itemQuery));
       let remaining = Number(count) > 0 ? Number(count) : Infinity;
       const moved = [];
 
       if (act === 'take' || act === 'withdraw') {
         for (const it of container.containerItems()) {
           if (remaining <= 0) break;
-          if (isAll || wanted.has(it.name) || it.name.includes(q)) {
+          if (isAll || wanted.has(it.name)) {
             const qty = Math.min(it.count, remaining);
             await container.withdraw(it.type, it.metadata, qty);
             moved.push(`${it.name}x${qty}`);
@@ -102,13 +104,13 @@ module.exports = {
             await sleep(120);
           }
         }
-        return moved.length ? { ok: true, message: `从箱子里拿出了：${moved.join('、')}。` } : { ok: false, error: `箱子里没有找到“${itemQuery}”。` };
+        return moved.length ? { ok: true, moved } : { ok: false, error: `Chest does not contain ${itemQuery}` };
       }
 
       if (act === 'store' || act === 'deposit') {
         for (const it of this.bot.inventory.items()) {
           if (remaining <= 0) break;
-          if (isAll || wanted.has(it.name) || it.name.includes(q)) {
+          if (isAll || wanted.has(it.name)) {
             const qty = Math.min(it.count, remaining);
             await container.deposit(it.type, it.metadata, qty);
             moved.push(`${it.name}x${qty}`);
@@ -116,7 +118,7 @@ module.exports = {
             await sleep(120);
           }
         }
-        return moved.length ? { ok: true, message: `已存入箱子：${moved.join('、')}。` } : { ok: false, error: `背包里没有可存入的“${itemQuery}”。` };
+        return moved.length ? { ok: true, moved } : { ok: false, error: `Inventory does not contain ${itemQuery}` };
       }
 
       return { ok: false, error: `未知箱子操作：${action}（支持 list / take / store）` };
@@ -163,8 +165,8 @@ module.exports = {
 
       let inputItem = null;
       if (q) {
-        const wanted = new Set(resolveNames(itemQuery, ITEM_ALIASES, this.mcData.itemsByName));
-        inputItem = this.bot.inventory.items().find((i) => wanted.has(i.name) || i.name.includes(q));
+        const wanted = new Set(toIds(itemQuery));
+        inputItem = this.bot.inventory.items().find((i) => wanted.has(i.name));
       } else {
         for (const name of SMELTABLE_PRIORITY) {
           inputItem = this.bot.inventory.items().find((i) => i.name === name);
@@ -174,8 +176,8 @@ module.exports = {
 
       if (!inputItem) {
         return collected.length
-          ? { ok: true, message: `没找到新的待烧物，但取出了已烤好的 ${collected.join('、')}！` }
-          : { ok: false, error: `背包里没有可烧炼的${itemQuery || '矿石或生肉'}。` };
+          ? { ok: true, collected }
+          : { ok: false, error: `No smeltable item found: ${itemQuery || 'any'}` };
       }
 
       const toSmelt = count > 0 ? Math.min(count, inputItem.count) : Math.min(inputItem.count, 16);
@@ -183,7 +185,7 @@ module.exports = {
       if (!furnace.fuelItem() && !(furnace.fuel > 0)) {
         let fuelItem = null;
         if (fuelQuery) {
-          const fw = new Set(resolveNames(fuelQuery, ITEM_ALIASES, this.mcData.itemsByName));
+          const fw = new Set(toIds(fuelQuery));
           fuelItem = this.bot.inventory.items().find((i) => fw.has(i.name));
         } else {
           for (const fname of FUEL_PRIORITY) {

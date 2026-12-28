@@ -10,7 +10,31 @@ module.exports = {
     return this.bot.players[target]?.entity || null;
   },
 
-  async gotoGoal(goal, timeoutMs = 25000) {
+  isOnLilyPad() {
+    const pos = this.bot.entity?.position;
+    if (!pos) return false;
+    const atFeet = this.bot.blockAt(pos.floored());
+    const justBelow = this.bot.blockAt(pos.offset(0, -0.25, 0).floored());
+    return atFeet?.name === 'lily_pad' || justBelow?.name === 'lily_pad';
+  },
+
+  async escapeLilyPad() {
+    if (!this.isOnLilyPad()) return false;
+    try {
+      this.bot.pathfinder.setGoal(null);
+      this.bot.setControlState('forward', true);
+      this.bot.setControlState('jump', true);
+      await new Promise((r) => setTimeout(r, 450));
+      this.bot.setControlState('jump', false);
+      await new Promise((r) => setTimeout(r, 250));
+    } finally {
+      this.bot.setControlState('forward', false);
+      this.bot.setControlState('jump', false);
+    }
+    return true;
+  },
+
+  async gotoGoalOnce(goal, timeoutMs = 25000) {
     this.bot.pathfinder.setMovements(this.movements);
     return new Promise((resolve, reject) => {
       let finished = false;
@@ -57,6 +81,19 @@ module.exports = {
       this.bot.on('path_reset', onStop);
       this.bot.pathfinder.setGoal(goal);
     });
+  },
+
+  async gotoGoal(goal, timeoutMs = 25000) {
+    if (this.isOnLilyPad()) await this.escapeLilyPad();
+    try {
+      return await this.gotoGoalOnce(goal, timeoutMs);
+    } catch (err) {
+      if (!this.cancelled && this.isOnLilyPad()) {
+        await this.escapeLilyPad();
+        return await this.gotoGoalOnce(goal, timeoutMs);
+      }
+      throw err;
+    }
   },
 
   async comeToPlayer(playerName) {

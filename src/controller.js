@@ -1,15 +1,26 @@
 const fs = require('fs');
 const path = require('path');
 const { Movements } = require('mineflayer-pathfinder');
-const { HOSTILE_MOBS } = require('./aliases');
 const navigation = require('./modules/navigation');
-const gathering = require('./modules/gathering');
-const building = require('./modules/building');
+const interaction = require('./modules/interaction');
 const storage = require('./modules/storage');
-const mobs = require('./modules/mobs');
+const combat = require('./modules/combat');
 
 const NOTES_FILE = path.join(__dirname, '..', 'notes.json');
 const PASSIVE_MOBS = new Set(['cow', 'pig', 'sheep', 'chicken', 'rabbit', 'horse', 'villager', 'llama', 'trader_llama', 'wandering_trader', 'wolf', 'cat']);
+const HOSTILE_MOBS = new Set([
+  'zombie', 'husk', 'drowned', 'zombie_villager', 'skeleton', 'stray', 'bogged', 'wither_skeleton',
+  'spider', 'cave_spider', 'creeper', 'witch', 'slime', 'phantom', 'pillager', 'vindicator',
+  'evoker', 'ravager', 'blaze', 'ghast', 'magma_cube', 'hoglin', 'piglin_brute', 'silverfish', 'endermite',
+]);
+
+function normalizeIds(input) {
+  if (!input) return [];
+  const raw = Array.isArray(input) ? input : String(input).split(',');
+  return raw
+    .map((s) => String(s || '').trim().toLowerCase().replace(/^minecraft:/, ''))
+    .filter(Boolean);
+}
 
 function chatSafe(bot, text) {
   if (!text) return;
@@ -35,10 +46,13 @@ class BotController {
     this.eatBusy = false;
 
     const defaultMove = new Movements(bot, mcData);
-    // Walk safely without breaking farms/walls or stacking random dirt pillars
+    // Walk safely without breaking farms/walls, stacking random pillars, or stepping on lily pads
     defaultMove.canDig = false;
     defaultMove.allow1by1towers = false;
     defaultMove.scafoldingBlocks = [];
+    if (mcData.blocksByName.lily_pad) {
+      defaultMove.blocksToAvoid.add(mcData.blocksByName.lily_pad.id);
+    }
     this.movements = defaultMove;
     bot.pathfinder.setMovements(defaultMove);
   }
@@ -194,6 +208,6 @@ class BotController {
   }
 }
 
-Object.assign(BotController.prototype, navigation, gathering, building, storage, mobs);
+Object.assign(BotController.prototype, navigation, interaction, storage, combat);
 
-module.exports = { BotController, chatSafe };
+module.exports = { BotController, chatSafe, HOSTILE_MOBS, normalizeIds };

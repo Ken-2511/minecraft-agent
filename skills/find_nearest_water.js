@@ -1,20 +1,18 @@
-// @description 在周围（默认半径 32 格，可用 args.radius 指定）搜索最近的水源，返回并报告坐标和距离
+// @description 搜索周围最近的水源（支持 args: { radius }，默认 32 格），返回坐标与距离
 
 const pos = api.getPos();
-const radius = (typeof args === 'object' && args && Number(args.radius) > 0) ? Math.min(Number(args.radius), 64) : 32;
+const radius = Number(args?.radius) > 0 ? Math.min(Number(args.radius), 48) : 32;
 const blocks = api.findBlocks('water', radius, 64);
 
 if (!blocks || blocks.length === 0) {
-  const msg = `周围${radius}格内没有找到水喵~`;
-  api.say(msg);
-  return msg;
+  return { found: false, radius };
 }
 
 let nearest = null;
 let minDistSq = Infinity;
 
 for (const b of blocks) {
-  if (api.isCancelled()) return '已取消';
+  if (api.isCancelled()) return { found: false, cancelled: true };
   const dx = b.x - pos.x;
   const dy = b.y - pos.y;
   const dz = b.z - pos.z;
@@ -25,13 +23,11 @@ for (const b of blocks) {
   }
 }
 
-if (!nearest) {
-  const msg = `周围${radius}格内没有找到水喵~`;
-  api.say(msg);
-  return msg;
-}
-
-const dist = Math.sqrt(minDistSq).toFixed(1);
-const msg = `最近的水在 (${nearest.x}, ${nearest.y}, ${nearest.z})，距离约 ${dist} 格喵！`;
-api.say(msg);
-return msg;
+if (!nearest) return { found: false, radius };
+return {
+  found: true,
+  x: nearest.x,
+  y: nearest.y,
+  z: nearest.z,
+  dist: Number(Math.sqrt(minDistSq).toFixed(1)),
+};

@@ -3,31 +3,36 @@ const path = require('path');
 const vm = require('vm');
 const { Vec3 } = require('vec3');
 const { goals } = require('mineflayer-pathfinder');
-const { BLOCK_ALIASES, ITEM_ALIASES, resolveNames } = require('./aliases');
+
+const toIds = (q) => (Array.isArray(q) ? q : String(q || '').split(','))
+  .map((s) => String(s || '').trim().toLowerCase().replace(/^minecraft:/, ''))
+  .filter(Boolean);
 
 const SKILLS_DIR = path.join(__dirname, '..', 'skills');
 const BACKUPS_DIR = path.join(SKILLS_DIR, '.backups');
 
 const FORBIDDEN_PATTERNS = [
-  /\bprocess\b/,
-  /\brequire\b/,
-  /\bimport\s*\(/,
-  /\bchild_process\b/,
-  /\beval\s*\(/,
-  /\bFunction\s*\(/,
-  /\bglobalThis\b/,
-  /\b__proto__\b/,
-  /constructor\s*\.\s*constructor/,
-  /\bfetch\s*\(/,
+  { pat: /\bprocess\b/, msg: '禁止访问 process' },
+  { pat: /\bchild_process\b/, msg: '禁止访问 child_process' },
+  { pat: /\beval\s*\(/, msg: '禁止调用 eval' },
+  { pat: /\bFunction\s*\(/, msg: '禁止调用 Function' },
+  { pat: /\bglobalThis\b/, msg: '禁止访问 globalThis' },
+  { pat: /\b__proto__\b/, msg: '禁止访问 __proto__' },
+  { pat: /constructor\s*\.\s*constructor/, msg: '禁止访问 constructor 链' },
+  { pat: /\bfetch\s*\(/, msg: '禁止网络请求 fetch' },
+  { pat: /\bimport\s*\(/, msg: '沙箱内禁止动态 import()，请改用 require(\'./技能名\')' },
+  { pat: /^\s*import\s+/m, msg: '沙箱内不要写 import，请改用 require(\'./技能名\')' },
+  { pat: /^\s*export\s+/m, msg: '沙箱内不要写 export，导出工具函数请用 module.exports = { ... }' },
 ];
 
 const SANDBOX_API_DOCS = `
-调用 run_code(code, saveAsName?, description?, longRunning?, argsJson?) 时，code 必须是纯 JS 函数体（禁止 require/process/fs/fetch/eval），可直接使用 args（调用传入参数对象）和以下安全 api（带 async 的必须 await）并 return 一句简短中文结果：
-- 状态/感知: api.getPos() | api.getOwnerPos() | api.getInventory() | api.getPlace(name) | api.blockAt(x,y,z) -> {name, boundingBox, metadata, properties}（成熟小麦为 name==='wheat' && (Number(properties?.age)===7 || metadata===7)） | api.findBlocks(query, maxDist=24, count=64)（上限128） | api.findEntities(maxDist=20) | api.isCancelled() | api.setStatus(text)（更新后台任务实时进度，方便主人聊天随时询问）
-- 移动/动作: await api.goto(x,y,z, range=1.5) | await api.goToPlace(name) | await api.come() | await api.lookAt(x,y,z) | await api.jump() | await api.sneak(bool) | await api.swingArm() | await api.spin(turns=1) | await api.sleep(ms) | api.say(text)
-- 方块/交互: await api.equip(itemQuery) | await api.digAt(x,y,z) | await api.collectDrops(radius=6) | await api.placeBlock(x,y,z, mat='') | await api.useItemOnBlock(x,y,z, itemQuery)（拿锄头右键泥土/草方块开垦，或拿种子右键耕地播种！）
-- 组合能力: await api.mine(q, count) | await api.craft(q, count) | await api.give(q, count) | await api.chest(act, q, count) | await api.smelt(q, count) | await api.placeTorches(count, radius) | api.Vec3
-守田/挂机等持续任务请传 longRunning: true（后台运行不阻塞聊天，纯本地循环零 API 费用，直到主人派新活或发 !stop 才停；循环里每轮用 await api.sleep(5000)，随时用 api.setStatus('已收X麦子') 更新进度，且务必检查 if (api.isCancelled()) return '已取消';）。
+调用 run_code(code, saveAsName?, description?, longRunning?, argsJson?) 时，code 是纯 JS 代码（禁止 process/fs/fetch/eval/import/export），所有方块/物品/生物参数请直接传标准 Minecraft 英文 ID（单个字符串如 'oak_log' 或数组如 ['oak_log','birch_log']），可直接使用 args、require('./技能名')（不要写 import）和以下原子 api（带 async 必须 await），最后直接 return 简洁 JSON 数据对象：
+- 状态/感知: api.getPos() | api.getOwnerPos() | api.getInventory() | api.heldItem() | api.getPlace(name) | api.blockAt(x,y,z) -> {name, boundingBox, metadata, properties, light}（成熟小麦: name==='wheat' && (Number(properties?.age)===7 || metadata===7)） | api.findBlocks(ids, maxDist=24, count=64)（上限128） | api.findEntities(maxDist=24) -> [{id,name,type,x,y,z,dist}] | api.isCancelled() | api.setStatus(text)
+- 移动/动作: await api.goto(x,y,z, range=1.5) | await api.gotoXZ(x,z) | await api.goToPlace(name) | await api.come() | await api.lookAt(x,y,z) | await api.jump() | await api.sneak(bool) | await api.swingArm() | await api.spin(turns=1) | await api.sleep(ms) | api.say(text)
+- 方块/交互: await api.equip(itemId) | await api.unequip() | await api.digAt(x,y,z)（自动处理抬头挖树与防弹回） | await api.collectDrops(radius=6) | await api.placeBlock(x,y,z, itemId='') | await api.useItemOnBlock(x,y,z, itemId)（开垦/播种/右键方块）
+- 协议/生存原子能力: await api.craft(itemId, count) | await api.give(itemIdOrAll, count) | await api.chest(act, itemIdOrAll, count) | await api.smelt(itemId, count, fuelId='') | await api.eat() | await api.sleepInBed() | await api.attack(mobId='') | await api.attackEntity(id) | api.setGuard(bool) | await api.fish(count=3) | api.Vec3
+- 复用技能: const fn = require('./find_nearest_water'); const w = await fn({ radius: 32 });（工具模块可用 module.exports = { ... } 导出）
+- 后台挂机: 守田/巡逻等持续任务传 longRunning: true（后台运行不阻塞聊天，零 API 费用，循环里用 await api.sleep(5000)、api.setStatus(...) 并检查 if (api.isCancelled()) return { stopped: true };）。
 `.trim();
 
 function sanitizeSkillName(name) {
@@ -181,10 +186,90 @@ class CodeSandbox {
 
   validateCode(code) {
     if (!code || code.length > 8000) return '代码为空或超过 8000 字符上限';
-    for (const pat of FORBIDDEN_PATTERNS) {
-      if (pat.test(code)) return `安全沙箱拦截：包含禁止关键字 (${pat})`;
+    for (const rule of FORBIDDEN_PATTERNS) {
+      if (rule.pat.test(code)) return `安全沙箱拦截：${rule.msg}`;
+    }
+    // Only allow require('./...') pointing inside skills/ (no external modules, no '..')
+    const reqMatches = code.matchAll(/\brequire\s*\(([^)]*)\)/g);
+    for (const m of reqMatches) {
+      const arg = String(m[1] || '').trim();
+      const lit = arg.match(/^(['"])(\.\/[a-zA-Z0-9_\u4e00-\u9fa5./-]+)\1$/);
+      if (!lit || lit[2].includes('..')) {
+        return `安全沙箱拦截：require 只允许加载 skills/ 内的相对路径（如 require('./find_nearest_water')），拒绝: require(${arg})`;
+      }
     }
     return null;
+  }
+
+  createSafeRequire(safeApi) {
+    const skillsRoot = path.resolve(SKILLS_DIR);
+    const cache = new Map();
+    const loadingStack = new Set();
+
+    const safeRequire = (specifier) => {
+      if (typeof specifier !== 'string' || !specifier.startsWith('./') || specifier.includes('..')) {
+        throw new Error(`require 只允许加载 skills/ 内的相对路径（如 './find_nearest_water'），收到: ${specifier}`);
+      }
+      const candidates = specifier.endsWith('.js') || specifier.endsWith('.json')
+        ? [path.resolve(skillsRoot, specifier)]
+        : [path.resolve(skillsRoot, `${specifier}.js`), path.resolve(skillsRoot, `${specifier}.json`)];
+
+      const resolved = candidates.find(
+        (p) => (p.startsWith(skillsRoot + path.sep)) && fs.existsSync(p) && fs.statSync(p).isFile()
+      );
+      if (!resolved) {
+        throw new Error(`在 skills/ 中找不到要引入的技能文件: ${specifier}`);
+      }
+      if (cache.has(resolved)) return cache.get(resolved);
+      if (loadingStack.has(resolved)) {
+        throw new Error(`检测到技能循环 require: ${path.basename(resolved)}`);
+      }
+
+      const parsed = this.parseSkillFile(resolved);
+      const err = this.validateCode(parsed.code);
+      if (err) throw new Error(`引入 ${path.basename(resolved)} 失败: ${err}`);
+
+      loadingStack.add(resolved);
+      try {
+        const isLibraryModule = /\bmodule\.exports\b|\bexports\s*\./.test(parsed.code);
+        if (isLibraryModule) {
+          const mod = { exports: {} };
+          const modCtx = vm.createContext({
+            api: safeApi,
+            require: safeRequire,
+            module: mod,
+            exports: mod.exports,
+            Math, JSON, Array, Object, Number, String, Boolean, Set, Map,
+            console: { log: (...a) => console.log(`[Skill:${parsed.name}]`, ...a) },
+          });
+          vm.runInContext(parsed.code, modCtx, { timeout: 5000, filename: path.basename(resolved) });
+          cache.set(resolved, mod.exports);
+          return mod.exports;
+        }
+
+        const fnCtx = vm.createContext({
+          api: safeApi,
+          require: safeRequire,
+          Math, JSON, Array, Object, Number, String, Boolean, Set, Map,
+          console: { log: (...a) => console.log(`[Skill:${parsed.name}]`, ...a) },
+        });
+        const compiledFn = vm.runInContext(
+          `(async (args) => {\n${parsed.code}\n})`,
+          fnCtx,
+          { timeout: 5000, filename: path.basename(resolved) }
+        );
+        const runner = (subArgs = {}) => {
+          const frozen = subArgs && typeof subArgs === 'object' ? Object.freeze({ ...subArgs }) : Object.freeze({});
+          return compiledFn(frozen);
+        };
+        cache.set(resolved, runner);
+        return runner;
+      } finally {
+        loadingStack.delete(resolved);
+      }
+    };
+
+    return safeRequire;
   }
 
   createSafeApi(controller, chatFn, taskToken) {
@@ -206,7 +291,7 @@ class CodeSandbox {
       try {
         if (typeof b.getProperties === 'function') properties = b.getProperties() || {};
       } catch {}
-      return { name: b.name, boundingBox: b.boundingBox, metadata: b.metadata, properties };
+      return { name: b.name, boundingBox: b.boundingBox, metadata: b.metadata, properties, light: b.light ?? 0 };
     };
 
     return Object.freeze({
@@ -224,10 +309,11 @@ class CodeSandbox {
         for (const it of bot.inventory.items()) inv[it.name] = (inv[it.name] || 0) + it.count;
         return inv;
       },
+      heldItem: () => (bot.heldItem ? bot.heldItem.name : null),
       getPlace: (name) => {
         const wps = controller.loadWaypoints();
         const k = wps[name] ? name : Object.keys(wps).find((x) => x.includes(name) || name.includes(x));
-        return k ? { ...wps[k] } : null;
+        return k ? { name: k, ...wps[k] } : null;
       },
       say: (text) => chatFn(text),
       sleep,
@@ -240,6 +326,11 @@ class CodeSandbox {
       goto: async (x, y, z, range = 1.5) => {
         if (isCancelled()) return false;
         await controller.gotoGoal(new goals.GoalNear(Number(x), Number(y), Number(z), Number(range) || 1.5), 15000);
+        return true;
+      },
+      gotoXZ: async (x, z) => {
+        if (isCancelled()) return false;
+        await controller.gotoGoal(new goals.GoalXZ(Math.round(Number(x)), Math.round(Number(z))), 15000);
         return true;
       },
       goToPlace: (name) => this.runSubAction(controller, isCancelled, () => controller.goToPlace(name)),
@@ -263,42 +354,46 @@ class CodeSandbox {
       },
       blockAt: (x, y, z) => packBlock(bot.blockAt(new Vec3(Math.floor(x), Math.floor(y), Math.floor(z)))),
       findBlocks: (query, maxDist = 24, count = 64) => {
-        const names = resolveNames(query, BLOCK_ALIASES, mcData.blocksByName);
+        const names = toIds(query);
         const ids = names.map((n) => mcData.blocksByName[n]?.id).filter((id) => id !== undefined);
         if (ids.length === 0) return [];
         const pts = bot.findBlocks({ matching: ids, maxDistance: Math.min(48, Number(maxDist) || 24), count: Math.min(128, Number(count) || 64) });
         return pts.map((p) => {
           const info = packBlock(bot.blockAt(p));
-          return { x: p.x, y: p.y, z: p.z, name: info?.name || '', metadata: info?.metadata, properties: info?.properties || {} };
+          return { x: p.x, y: p.y, z: p.z, name: info?.name || '', metadata: info?.metadata, properties: info?.properties || {}, light: info?.light ?? 0 };
         });
       },
-      findEntities: (maxDist = 20) => {
+      findEntities: (maxDist = 24) => {
         const bp = bot.entity.position;
+        const limit = Math.min(56, Number(maxDist) || 24);
         return Object.values(bot.entities)
-          .filter((e) => e && e.position && e !== bot.entity && e.position.distanceTo(bp) <= Math.min(40, Number(maxDist) || 20))
-          .map((e) => ({ name: e.name || e.username || 'unknown', type: e.type, x: Math.round(e.position.x), y: Math.round(e.position.y), z: Math.round(e.position.z), dist: Math.round(e.position.distanceTo(bp)) }))
-          .slice(0, 20);
+          .filter((e) => e && e.position && e !== bot.entity && e.position.distanceTo(bp) <= limit)
+          .map((e) => ({
+            id: e.id,
+            name: e.name || e.username || 'unknown',
+            type: e.type,
+            x: Math.round(e.position.x),
+            y: Math.round(e.position.y),
+            z: Math.round(e.position.z),
+            dist: Number(e.position.distanceTo(bp).toFixed(1)),
+          }))
+          .sort((a, b) => a.dist - b.dist)
+          .slice(0, 32);
       },
       equip: async (itemQuery) => {
-        const names = new Set(resolveNames(itemQuery, ITEM_ALIASES, mcData.itemsByName));
-        const it = bot.inventory.items().find((i) => names.has(i.name) || i.name.includes(String(itemQuery || '').toLowerCase()));
+        const names = new Set(toIds(itemQuery));
+        const it = bot.inventory.items().find((i) => names.has(i.name));
         if (!it) return false;
         await bot.equip(it, 'hand');
         return true;
       },
-      digAt: async (x, y, z) => {
-        const pos = new Vec3(Math.floor(x), Math.floor(y), Math.floor(z));
-        const b = bot.blockAt(pos);
-        if (!b || b.name === 'air') return false;
-        if (bot.entity.position.distanceTo(pos) > 4.2) {
-          await controller.gotoGoal(new goals.GoalNear(pos.x, pos.y, pos.z, 3), 10000);
-        }
-        const fresh = bot.blockAt(pos);
-        if (!fresh || !bot.canDigBlock(fresh)) return false;
-        const tool = bot.pathfinder.bestHarvestTool(fresh);
-        if (tool) await bot.equip(tool, 'hand').catch(() => {});
-        await controller.digWithTimeout(fresh, 8000);
+      unequip: async () => {
+        await bot.unequip('hand').catch(() => {});
         return true;
+      },
+      digAt: async (x, y, z) => {
+        if (isCancelled()) return false;
+        return await controller.digBlockAt(new Vec3(Math.floor(x), Math.floor(y), Math.floor(z)));
       },
       collectDrops: async (radius = 6) => {
         await controller.collectNearbyDrops(Math.min(10, Number(radius) || 6));
@@ -312,8 +407,8 @@ class CodeSandbox {
         const targetBlock = bot.blockAt(pos);
         if (!targetBlock || targetBlock.name === 'air') return false;
         if (itemQuery) {
-          const names = new Set(resolveNames(itemQuery, ITEM_ALIASES, mcData.itemsByName));
-          const it = bot.inventory.items().find((i) => names.has(i.name) || i.name.includes(String(itemQuery).toLowerCase()));
+          const names = new Set(toIds(itemQuery));
+          const it = bot.inventory.items().find((i) => names.has(i.name));
           if (!it) return false;
           await bot.equip(it, 'hand');
         }
@@ -344,12 +439,20 @@ class CodeSandbox {
           }
         }
       },
-      mine: (q, c = 4) => this.runSubAction(controller, isCancelled, () => controller.mineBlocks(q, c)),
       craft: (q, c = 1) => this.runSubAction(controller, isCancelled, () => controller.craftItem(q, c)),
-      give: (q = 'all', c = 0) => this.runSubAction(controller, isCancelled, () => controller.giveItems(q, c, controller.ownerName)),
+      give: (q = 'all', c = 0, target = '') => this.runSubAction(controller, isCancelled, () => controller.giveItems(q, c, target || controller.ownerName)),
       chest: (a = 'list', q = 'all', c = 0) => this.runSubAction(controller, isCancelled, () => controller.useChest(a, q, c)),
-      smelt: (q = '', c = 0) => this.runSubAction(controller, isCancelled, () => controller.smeltItems(q, c)),
-      placeTorches: (c = 4, r = 12) => this.runSubAction(controller, isCancelled, () => controller.placeTorches(c, r)),
+      smelt: (q = '', c = 0, fuel = '') => this.runSubAction(controller, isCancelled, () => controller.smeltItems(q, c, fuel)),
+      eat: () => controller.eatFood(),
+      sleepInBed: () => controller.sleepInBed(),
+      attack: (q = '') => this.runSubAction(controller, isCancelled, () => controller.attackMob(q)),
+      attackEntity: async (entityId) => {
+        if (isCancelled()) return { ok: false, error: '任务已取消' };
+        const entity = bot.entities[entityId];
+        return await controller.attackEntity(entity, 18000);
+      },
+      setGuard: (enable = true) => controller.setGuardMode(Boolean(enable)),
+      fish: (c = 3) => this.runSubAction(controller, isCancelled, () => controller.startFishing(c)),
     });
   }
 
@@ -377,19 +480,36 @@ class CodeSandbox {
 
     const safeArgs = args && typeof args === 'object' ? Object.freeze({ ...args }) : Object.freeze({});
     const safeApi = this.createSafeApi(controller, chatFn, taskToken);
+    const safeRequire = this.createSafeRequire(safeApi);
+    const mod = { exports: {} };
     const sandbox = vm.createContext({
       api: safeApi,
       args: safeArgs,
+      require: safeRequire,
+      module: mod,
+      exports: mod.exports,
       Math, JSON, Array, Object, Number, String, Boolean, Set, Map,
       console: { log: (...a) => console.log('[CodeAct]', ...a) },
     });
+
+    const formatResult = (res, savedName = '') => {
+      const extra = savedName ? { savedSkill: savedName } : {};
+      if (res && typeof res === 'object') {
+        if (res.ok === false) return { ok: false, error: res.error || JSON.stringify(res), ...extra };
+        return { ok: true, result: res, ...extra };
+      }
+      if (res === undefined && mod.exports && Object.keys(mod.exports).length > 0) {
+        return { ok: true, result: { exported: Object.keys(mod.exports) }, ...extra };
+      }
+      return { ok: true, result: res === undefined ? null : res, ...extra };
+    };
 
     const cleanupIfCurrent = () => {
       if (controller.taskToken !== taskToken) return;
       try { controller.bot.setControlState('sneak', false); } catch {}
       try { controller.bot.setControlState('jump', false); } catch {}
       if (controller.bgTask?.token === taskToken) controller.bgTask = null;
-      controller.mode = 'idle';
+      if (controller.mode === 'busy') controller.mode = 'idle';
     };
 
     if (longRunning) {
@@ -423,15 +543,15 @@ class CodeSandbox {
         return { ok: false, error: e?.message || String(e) };
       }
 
-      let savedNote = '';
+      let savedName = '';
       if (saveAsName && String(saveAsName).trim()) {
         const saved = this.saveSkill(saveAsName, description, code, true);
-        savedNote = `（已保存为技能「${saved.name}」）`;
+        savedName = saved.name;
       }
 
       if (earlyOutcome.done) {
         cleanupIfCurrent();
-        return { ok: true, message: `${earlyOutcome.res ? String(earlyOutcome.res) : '执行完成'}${savedNote}` };
+        return formatResult(earlyOutcome.res, savedName);
       }
 
       // Still running cleanly: detach to background so chat stays unblocked
@@ -459,7 +579,8 @@ class CodeSandbox {
       return {
         ok: true,
         background: true,
-        message: `已在后台启动长期任务「${taskLabel}」${savedNote}，期间随时可以跟我聊天，发 !stop 可停止。`,
+        task: taskLabel,
+        ...(savedName ? { savedSkill: savedName } : {}),
       };
     }
 
@@ -479,12 +600,12 @@ class CodeSandbox {
         }),
       ]);
 
-      let savedNote = '';
+      let savedName = '';
       if (saveAsName && String(saveAsName).trim()) {
         const saved = this.saveSkill(saveAsName, description, code, false);
-        savedNote = `（已保存为可复用技能「${saved.name}」）`;
+        savedName = saved.name;
       }
-      return { ok: true, message: `${result ? String(result) : '执行完成'}${savedNote}` };
+      return formatResult(result, savedName);
     } catch (e) {
       return { ok: false, timedOut, error: e?.message || String(e) };
     } finally {
