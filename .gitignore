@@ -1,0 +1,28 @@
+# Secrets & local config
+.env
+.env.local
+
+# Dependencies
+node_modules/
+
+# Personal runtime state & automatic backups
+waypoints.json
+notes.json
+skills/.backups/
+
+# Local launcher scripts & custom skins
+start.sh
+start-bg.sh
+stop.sh
+skins/
+
+# ViaProxy runtime & generated files
+viaproxy/
+viaproxy.log
+viaproxy.yml
+via*.yml
+viabedrock/
+logs/
+jars/
+plugins/
+saves.json

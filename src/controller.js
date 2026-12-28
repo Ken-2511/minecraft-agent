@@ -1,0 +1,199 @@
+const fs = require('fs');
+const path = require('path');
+const { Movements } = require('mineflayer-pathfinder');
+const { HOSTILE_MOBS } = require('./aliases');
+const navigation = require('./modules/navigation');
+const gathering = require('./modules/gathering');
+const building = require('./modules/building');
+const storage = require('./modules/storage');
+const mobs = require('./modules/mobs');
+
+const NOTES_FILE = path.join(__dirname, '..', 'notes.json');
+const PASSIVE_MOBS = new Set(['cow', 'pig', 'sheep', 'chicken', 'rabbit', 'horse', 'villager', 'llama', 'trader_llama', 'wandering_trader', 'wolf', 'cat']);
+
+function chatSafe(bot, text) {
+  if (!text) return;
+  const cleaned = String(text).replace(/[\r\n]+/g, ' ').replace(/\s+/g, ' ').trim();
+  if (!cleaned) return;
+  const maxLen = 180;
+  for (let i = 0; i < cleaned.length; i += maxLen) {
+    bot.chat(cleaned.slice(i, i + maxLen));
+  }
+}
+
+class BotController {
+  constructor(bot, mcData, ownerName) {
+    this.bot = bot;
+    this.mcData = mcData;
+    this.ownerName = ownerName;
+    this.cancelled = false;
+    this.taskToken = 0;
+    this.bgTask = null;
+    this._preserveTask = false;
+    this.mode = 'idle';
+    this.guardInterval = null;
+    this.eatBusy = false;
+
+    const defaultMove = new Movements(bot, mcData);
+    // Walk safely without breaking farms/walls or stacking random dirt pillars
+    defaultMove.canDig = false;
+    defaultMove.allow1by1towers = false;
+    defaultMove.scafoldingBlocks = [];
+    this.movements = defaultMove;
+    bot.pathfinder.setMovements(defaultMove);
+  }
+
+  cancelCurrentTask() {
+    if (!this._preserveTask) {
+      this.taskToken++;
+      this.bgTask = null;
+    }
+    this.cancelled = true;
+    this.mode = 'idle';
+    if (this.guardInterval) {
+      clearInterval(this.guardInterval);
+      this.guardInterval = null;
+    }
+    try { this.bot.pathfinder.setGoal(null); } catch {}
+    try { this.bot.pvp.stop(); } catch {}
+    try { this.bot.stopDigging(); } catch {}
+  }
+
+  stopAll() {
+    const hadBg = this.bgTask?.name;
+    this.cancelCurrentTask();
+    return {
+      ok: true,
+      message: hadBg ? `已停止后台任务「${hadBg}」及当前所有动作。` : '已停止当前所有动作。',
+    };
+  }
+
+  loadNotes() {
+    try {
+      if (fs.existsSync(NOTES_FILE)) {
+        const arr = JSON.parse(fs.readFileSync(NOTES_FILE, 'utf8'));
+        if (Array.isArray(arr)) return arr.filter((x) => typeof x === 'string' && x.trim());
+      }
+    } catch {}
+    return [];
+  }
+
+  saveNotes(notes) {
+    fs.writeFileSync(NOTES_FILE, JSON.stringify(notes.slice(-30), null, 2));
+  }
+
+  addNote(text) {
+    const clean = String(text || '').replace(/[\r\n]+/g, ' ').trim().slice(0, 120);
+    if (!clean) return { ok: false, error: '笔记内容不能为空。' };
+    const notes = this.loadNotes();
+    if (!notes.includes(clean)) {
+      notes.push(clean);
+      this.saveNotes(notes);
+    }
+    return { ok: true, notes, message: `记在小本本上啦：「${clean}」` };
+  }
+
+  removeNote(query) {
+    const q = String(query || '').trim();
+    if (!q) return { ok: false, error: '请说明要删哪条笔记（序号或关键词）。' };
+    const notes = this.loadNotes();
+    let idx = -1;
+    if (/^\d+$/.test(q)) {
+      const n = Number(q) - 1;
+      if (n >= 0 && n < notes.length) idx = n;
+    } else {
+      idx = notes.findIndex((n) => n.includes(q));
+    }
+    if (idx === -1) return { ok: false, error: `小本本里没找到匹配“${q}”的笔记。` };
+    const [removed] = notes.splice(idx, 1);
+    this.saveNotes(notes);
+    return { ok: true, notes, message: `已划掉笔记：「${removed}」` };
+  }
+
+  listNotes() {
+    const notes = this.loadNotes();
+    if (!notes.length) return { ok: true, notes: [], message: '小本本目前是空的。' };
+    return {
+      ok: true,
+      notes,
+      message: `小本本(${notes.length}条)：${notes.map((n, i) => `${i + 1}.${n}`).join('；')}`,
+    };
+  }
+
+  getSurroundingsSummary() {
+    const pos = this.bot.entity?.position;
+    if (!pos) return '';
+    const parts = [this.bot.time?.isDay === false ? '黑夜' : '白天'];
+    if (this.bot.isRaining) parts.push('下雨');
+
+    const checkBlock = (label, names) => {
+      const ids = names.map((n) => this.mcData.blocksByName[n]?.id).filter((id) => id !== undefined);
+      if (!ids.length) return;
+      const found = this.bot.findBlock({ matching: ids, maxDistance: 14 });
+      if (found) parts.push(label);
+    };
+    checkBlock('箱子', ['chest', 'trapped_chest', 'barrel']);
+    checkBlock('熔炉', ['furnace', 'blast_furnace', 'smoker']);
+    checkBlock('工作台', ['crafting_table']);
+    checkBlock('农田', ['farmland']);
+    checkBlock('床', Object.keys(this.mcData.blocksByName).filter((n) => n.endsWith('_bed')));
+
+    const mobCounts = {};
+    for (const e of Object.values(this.bot.entities)) {
+      if (!e || !e.position || e === this.bot.entity) continue;
+      if (e.position.distanceTo(pos) > 16) continue;
+      if (PASSIVE_MOBS.has(e.name)) mobCounts[e.name] = (mobCounts[e.name] || 0) + 1;
+    }
+    const animals = Object.entries(mobCounts).slice(0, 4).map(([k, v]) => `${k}x${v}`);
+    if (animals.length) parts.push(`动物:${animals.join(',')}`);
+    return parts.join(' ');
+  }
+
+  getBgTaskSummary() {
+    if (!this.bgTask) return null;
+    const mins = Math.max(0, Math.round((Date.now() - this.bgTask.startedAt) / 60000));
+    return {
+      name: this.bgTask.name,
+      description: this.bgTask.description,
+      status: this.bgTask.status || '运行中',
+      minutes: mins,
+    };
+  }
+
+  getStatus() {
+    const pos = this.bot.entity?.position;
+    const invSummary = {};
+    for (const item of this.bot.inventory.items()) {
+      invSummary[item.name] = (invSummary[item.name] || 0) + item.count;
+    }
+    const nearbyPlayers = Object.values(this.bot.players)
+      .filter((p) => p.username !== this.bot.username && p.entity)
+      .map((p) => ({ name: p.username, distance: Math.round(p.entity.position.distanceTo(pos)) }));
+    const nearbyHostiles = Object.values(this.bot.entities)
+      .filter((e) => e && e.position && HOSTILE_MOBS.has(e.name) && e.position.distanceTo(pos) <= 20)
+      .map((e) => ({ name: e.name, distance: Math.round(e.position.distanceTo(pos)) }))
+      .slice(0, 8);
+
+    return {
+      ok: true,
+      name: this.bot.username,
+      owner: this.ownerName,
+      mode: this.bgTask ? `bg:${this.bgTask.name}` : this.mode,
+      bgTask: this.getBgTaskSummary(),
+      health: Math.round(this.bot.health),
+      food: Math.round(this.bot.food),
+      position: pos ? { x: Math.round(pos.x), y: Math.round(pos.y), z: Math.round(pos.z) } : null,
+      isDay: this.bot.time?.isDay ?? true,
+      surroundings: this.getSurroundingsSummary(),
+      inventory: invSummary,
+      savedPlaces: Object.keys(this.loadWaypoints()),
+      notes: this.loadNotes(),
+      nearbyPlayers,
+      nearbyHostiles,
+    };
+  }
+}
+
+Object.assign(BotController.prototype, navigation, gathering, building, storage, mobs);
+
+module.exports = { BotController, chatSafe };
