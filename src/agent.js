@@ -1,3 +1,4 @@
+const crypto = require('crypto');
 const { SANDBOX_API_DOCS } = require('./sandbox');
 
 // 4 crisp core tools (CodeAct-first architecture)
@@ -81,21 +82,50 @@ function parseJsonObject(raw) {
   }
 }
 
+const MAX_TOOL_RESULT_CHARS = 4000;
+
+function truncateToolContent(obj) {
+  const str = JSON.stringify(obj);
+  if (str.length <= MAX_TOOL_RESULT_CHARS) return str;
+  return `${str.slice(0, MAX_TOOL_RESULT_CHARS)}...(truncated)`;
+}
+
 class AgentBrain {
-  constructor({ apiKey, model, baseUrl, reasoningEffort, botName, ownerName, sandbox }) {
+  constructor({ apiKey, model, baseUrl, reasoningEffort, compactTokens, botName, ownerName, sandbox }) {
     this.apiKey = apiKey || '';
     this.model = model || 'meta/muse-ember-1.1';
     this.baseUrl = String(baseUrl || 'https://openrouter.ai/api/v1').replace(/\/+$/, '');
     this.reasoningEffort = reasoningEffort || '';
+    this.compactTokenThreshold = Math.max(4000, Number(compactTokens) || 100000);
     this.botName = botName;
     this.ownerName = ownerName;
     this.sandbox = sandbox;
     this.history = [];
+    this.sessionId = crypto.randomUUID();
+    this.lastPromptTokens = 0;
+    this.totalPromptTokens = 0;
+    this.totalCachedTokens = 0;
+    this.sessionCost = 0;
     this.busy = false;
   }
 
   resetHistory() {
     this.history = [];
+    this.lastPromptTokens = 0;
+    this.sessionId = crypto.randomUUID();
+  }
+
+  getUsageStats() {
+    const cacheRate = this.totalPromptTokens > 0
+      ? Math.round((this.totalCachedTokens / this.totalPromptTokens) * 100)
+      : 0;
+    return {
+      messages: this.history.length,
+      lastPromptTokens: this.lastPromptTokens,
+      compactThreshold: this.compactTokenThreshold,
+      cacheHitPercent: cacheRate,
+      sessionCost: Number(this.sessionCost.toFixed(5)),
+    };
   }
 
   setModel(model) {
@@ -117,14 +147,17 @@ class AgentBrain {
     ].join('\n');
   }
 
-  async callOpenRouter(messages) {
+  async callOpenRouter(messages, { useTools = true, toolChoice = 'auto', temperature = 0.5 } = {}) {
     const body = {
       model: this.model,
       messages,
-      tools: TOOL_DEFINITIONS,
-      tool_choice: 'auto',
-      temperature: 0.5,
+      temperature,
+      session_id: this.sessionId,
     };
+    if (useTools) {
+      body.tools = TOOL_DEFINITIONS;
+      body.tool_choice = toolChoice;
+    }
     if (this.reasoningEffort) {
       body.reasoning = { effort: this.reasoningEffort };
     }
@@ -139,6 +172,7 @@ class AgentBrain {
             'Content-Type': 'application/json',
             'HTTP-Referer': 'https://github.com/Ken-2511/minecraft-agent',
             'X-Title': 'minecraft-agent',
+            'x-session-id': this.sessionId,
           },
           body: JSON.stringify(body),
           signal: AbortSignal.timeout(45000),
@@ -164,6 +198,24 @@ class AgentBrain {
         if (!choice?.message) {
           throw new Error(`OpenRouter 返回格式异常: ${rawText.slice(0, 200)}`);
         }
+
+        const u = data?.usage;
+        if (u) {
+          const inTok = Number(u.prompt_tokens) || 0;
+          const cachedTok = Number(u.prompt_tokens_details?.cached_tokens) || 0;
+          const outTok = Number(u.completion_tokens) || 0;
+          const reasonTok = Number(u.completion_tokens_details?.reasoning_tokens) || 0;
+          const cost = Number(u.cost) || 0;
+          this.lastPromptTokens = inTok;
+          this.totalPromptTokens += inTok;
+          this.totalCachedTokens += cachedTok;
+          this.sessionCost += cost;
+          const hitPct = inTok > 0 ? Math.round((cachedTok / inTok) * 100) : 0;
+          console.log(
+            `[LLM ${data.provider || '?'}] in=${inTok} (cached=${cachedTok}/${hitPct}%) out=${outTok}(r=${reasonTok}) cost=$${cost.toFixed(5)}`
+          );
+        }
+
         return choice.message;
       } catch (e) {
         lastErr = e;
@@ -175,6 +227,37 @@ class AgentBrain {
       }
     }
     throw lastErr;
+  }
+
+  async compactHistory() {
+    if (!this.apiKey) return { ok: false, error: '未配置 OPENROUTER_API_KEY' };
+    if (this.history.length < 4) {
+      return { ok: true, skipped: true, message: '当前对话还很短，不需要压缩哦~' };
+    }
+    const beforeMessages = this.history.length;
+    const beforeTokens = this.lastPromptTokens;
+    const compactPrompt = [
+      { role: 'system', content: this.buildSystemInstruction() },
+      ...this.history,
+      {
+        role: 'user',
+        content: '请把以上全部对话历史浓缩成一段极简中文前情摘要（300字以内）：保留关键事实、重要坐标、未完成约定、刚创建或优化过的技能名、以及主人偏好；省略寒暄和过程细节。只输出摘要正文，不要额外客套。',
+      },
+    ];
+
+    // Keep tools with tool_choice='none' so even the 100k compaction call hits the warm KV prefix cache
+    const summaryMsg = await this.callOpenRouter(compactPrompt, { useTools: true, toolChoice: 'none', temperature: 0.2 });
+    const summary = String(summaryMsg.content || '').trim();
+    if (!summary) return { ok: false, error: '压缩摘要生成为空' };
+
+    this.history = [
+      { role: 'user', content: `[前情摘要]\n${summary}` },
+      { role: 'assistant', content: '明白啦主人，猫猫已经把之前的关键事情浓缩记好了，我们继续吧~' },
+    ];
+    this.lastPromptTokens = 0;
+    this.sessionId = crypto.randomUUID();
+    console.log(`[Context Compact] ${beforeMessages} msgs (~${beforeTokens} tok) -> 2 msgs (new session=${this.sessionId.slice(0, 8)})`);
+    return { ok: true, beforeMessages, beforeTokens, summary };
   }
 
   async runTool(controller, name, args = {}, chatFn = () => {}) {
@@ -244,29 +327,29 @@ class AgentBrain {
 
       const contextualInput = `[状态 HP:${status.health}/20 饱食:${status.food}/20 坐标:${status.position?.x},${status.position?.y},${status.position?.z} 模式:${status.mode}${bgHint}${envHint}${hostilesHint}${placesHint}${learnedHint}${notesHint} 背包:${JSON.stringify(status.inventory)}]${chatSnippet} ${this.ownerName}说: ${userMessage}`;
 
+      // Strict append-only history: never slice or mutate earlier messages so KV prefix cache stays warm
       this.history.push({ role: 'user', content: contextualInput });
-      if (this.history.length > 14) this.history = this.history.slice(-14);
 
-      const messages = [
-        { role: 'system', content: this.buildSystemInstruction() },
-        ...this.history,
-      ];
+      const systemMsg = { role: 'system', content: this.buildSystemInstruction() };
       const MAX_STEPS = 24;
 
       for (let step = 0; step < MAX_STEPS; step++) {
         if (controller.cancelled && step > 0) return;
 
-        const assistantMsg = await this.callOpenRouter(messages);
+        const assistantMsg = await this.callOpenRouter([systemMsg, ...this.history]);
         const toolCalls = Array.isArray(assistantMsg.tool_calls) ? assistantMsg.tool_calls : [];
 
         if (toolCalls.length > 0) {
-          messages.push({
-            role: 'assistant',
-            content: assistantMsg.content || '',
-            tool_calls: toolCalls,
-          });
-
+          const toolResults = [];
           for (const call of toolCalls) {
+            if (controller.cancelled) {
+              toolResults.push({
+                role: 'tool',
+                tool_call_id: call.id,
+                content: JSON.stringify({ ok: false, error: '任务已取消' }),
+              });
+              continue;
+            }
             const fnName = call.function?.name || '';
             const fnArgs = parseJsonObject(call.function?.arguments);
             const logArgs = fnName === 'run_code'
@@ -277,12 +360,18 @@ class AgentBrain {
             const result = await this.runTool(controller, fnName, fnArgs, onReply);
             console.log(`[Tool Result] ${fnName} ->`, JSON.stringify(result).slice(0, 240));
 
-            messages.push({
+            toolResults.push({
               role: 'tool',
               tool_call_id: call.id,
-              content: JSON.stringify(result),
+              content: truncateToolContent(result),
             });
           }
+
+          // Atomically append assistant tool_calls + all matching tool results
+          this.history.push(
+            { role: 'assistant', content: assistantMsg.content || '', tool_calls: toolCalls },
+            ...toolResults
+          );
           continue;
         }
 
@@ -290,12 +379,23 @@ class AgentBrain {
         if (replyText) {
           this.history.push({ role: 'assistant', content: replyText });
           onReply(replyText);
+        } else {
+          this.history.push({ role: 'assistant', content: '好哒~' });
+        }
+
+        // Auto-compact once exact prompt_tokens crosses threshold (after replying so zero added reply latency)
+        if (this.lastPromptTokens >= this.compactTokenThreshold && this.history.length >= 6) {
+          await this.compactHistory().catch((e) => console.warn('[Auto-Compact Error]', e?.message || e));
         }
         return;
       }
 
       onReply('这串超长任务已经执行 24 步啦，我先歇一口气向你汇报！');
     } catch (err) {
+      // Roll back dangling unresponded user message if API failed on step 0
+      if (this.history.length > 0 && this.history[this.history.length - 1].role === 'user') {
+        this.history.pop();
+      }
       console.error('[Agent Error]', err?.message || err);
       const status = err?.status;
       if (status === 401 || status === 403) {

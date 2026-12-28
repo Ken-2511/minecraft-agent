@@ -31,6 +31,7 @@ const CONFIG = {
   openrouterModel: process.env.OPENROUTER_MODEL || 'meta/muse-ember-1.1',
   openrouterBaseUrl: process.env.OPENROUTER_BASE_URL || 'https://openrouter.ai/api/v1',
   openrouterReasoningEffort: process.env.OPENROUTER_REASONING_EFFORT || '',
+  compactTokens: Number(process.env.COMPACT_TOKENS) || 100000,
 };
 
 let freeChatMode = false;
@@ -73,6 +74,7 @@ function startBot() {
       model: CONFIG.openrouterModel,
       baseUrl: CONFIG.openrouterBaseUrl,
       reasoningEffort: CONFIG.openrouterReasoningEffort,
+      compactTokens: CONFIG.compactTokens,
       botName: CONFIG.username,
       ownerName: CONFIG.owner,
       sandbox,
@@ -117,7 +119,7 @@ function startBot() {
       const [arg1, arg2, arg3] = rest;
 
       if (cmd === 'help') {
-        chatSafe(bot, '指令: !come !follow !guard !stop !mine !craft !build !chest !smelt !torch !fish !hunt !lure !save !go !places !notes !skills !run !forget !give !inv !model !chat !reset');
+        chatSafe(bot, '指令: !come !follow !guard !stop !mine !craft !build !chest !smelt !torch !fish !hunt !lure !save !go !places !notes !skills !run !forget !give !inv !model !compact !chat !reset');
         return;
       }
       if (cmd === 'stop') {
@@ -278,9 +280,26 @@ function startBot() {
       }
       if (cmd === 'inv' || cmd === 'status') {
         const st = controller.getStatus();
+        const us = brain.getUsageStats();
         const items = Object.entries(st.inventory).map(([k, v]) => `${k}x${v}`).join(', ') || '空';
         const bgText = st.bgTask ? ` 后台:${st.bgTask.name}(${st.bgTask.status})` : '';
-        chatSafe(bot, `血量 ${st.health}/20 饱食 ${st.food}/20 模式:${st.mode}${bgText} 背包: ${items}`);
+        chatSafe(bot, `血量 ${st.health}/20 饱食 ${st.food}/20 模式:${st.mode}${bgText} 上下文:${us.lastPromptTokens}/${us.compactThreshold}tok(缓存${us.cacheHitPercent}%) 背包: ${items}`);
+        return;
+      }
+      if (cmd === 'compact') {
+        if (brain.busy) {
+          chatSafe(bot, '我正忙着呢，等这步干完再压缩吧！');
+          return;
+        }
+        brain.busy = true;
+        try {
+          const res = await brain.compactHistory();
+          if (!res.ok) chatSafe(bot, `压缩失败：${res.error}`);
+          else if (res.skipped) chatSafe(bot, res.message);
+          else chatSafe(bot, `上下文已压缩（${res.beforeMessages}条 / ~${res.beforeTokens}tok -> 摘要），记忆轻装上阵啦~`);
+        } finally {
+          brain.busy = false;
+        }
         return;
       }
       if (cmd === 'model') {
