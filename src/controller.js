@@ -1,10 +1,42 @@
 const fs = require('fs');
 const path = require('path');
+const { Vec3 } = require('vec3');
 const { Movements } = require('mineflayer-pathfinder');
 const navigation = require('./modules/navigation');
 const interaction = require('./modules/interaction');
 const storage = require('./modules/storage');
 const combat = require('./modules/combat');
+
+function isOpenPortalBlock(b) {
+  if (!b || !b.name) return false;
+  const isDoorOrGate = (b.name.endsWith('_door') && !b.name.endsWith('trapdoor')) || b.name.endsWith('_fence_gate');
+  if (!isDoorOrGate) return false;
+  try {
+    const props = typeof b.getProperties === 'function' ? b.getProperties() : b.properties;
+    return props?.open === true || props?.open === 'true';
+  } catch {
+    return false;
+  }
+}
+
+function computeOpenPortalCenter(block, bx, by, bz) {
+  let ox = 0.5;
+  let oz = 0.5;
+  const shapes = Array.isArray(block?.shapes) ? block.shapes : [];
+  if (shapes.length > 0) {
+    const s = shapes[0]; // [minX, minY, minZ, maxX, maxY, maxZ]
+    const spanX = s[3] - s[0];
+    const spanZ = s[5] - s[2];
+    if (spanX < 0.5 && spanZ > 0.5) {
+      // Door leaf hugs west or east edge -> center in the remaining open X gap
+      ox = s[0] < 0.5 ? (s[3] + 1) / 2 : s[0] / 2;
+    } else if (spanZ < 0.5 && spanX > 0.5) {
+      // Door leaf hugs north or south edge -> center in the remaining open Z gap
+      oz = s[2] < 0.5 ? (s[5] + 1) / 2 : s[2] / 2;
+    }
+  }
+  return { x: bx + ox, y: by, z: bz + oz };
+}
 
 const NOTES_FILE = path.join(__dirname, '..', 'notes.json');
 const PASSIVE_MOBS = new Set(['cow', 'pig', 'sheep', 'chicken', 'rabbit', 'horse', 'villager', 'llama', 'trader_llama', 'wandering_trader', 'wolf', 'cat']);
@@ -58,18 +90,55 @@ class BotController {
     const origGetBlock = defaultMove.getBlock.bind(defaultMove);
     defaultMove.getBlock = (pos, dx, dy, dz) => {
       const b = origGetBlock(pos, dx, dy, dz);
-      if (b && b.name && ((b.name.endsWith('_door') && !b.name.endsWith('trapdoor')) || b.name.endsWith('_fence_gate'))) {
-        try {
-          const props = typeof b.getProperties === 'function' ? b.getProperties() : b.properties;
-          if (props?.open === true || props?.open === 'true') {
-            b.safe = !defaultMove.blocksToAvoid.has(b.type);
-            b.physical = false;
-            b.height = (pos ? pos.y : 0) + dy;
-          }
-        } catch {}
+      if (isOpenPortalBlock(b)) {
+        b.safe = !defaultMove.blocksToAvoid.has(b.type);
+        b.physical = false;
+        b.height = (pos ? pos.y : 0) + dy;
       }
       return b;
     };
+
+    // Fix mineflayer-pathfinder postProcessPath(), which calls getPositionOnTopOf(openDoor) and shifts
+    // waypoints +1 block upward onto the top edge of the open door leaf (e.g. y=65 instead of y=64).
+    const fixOpenDoorWaypoints = (nodes) => {
+      if (!Array.isArray(nodes)) return;
+      for (const node of nodes) {
+        if (!node || (node.toBreak && node.toBreak.length > 0) || (node.toPlace && node.toPlace.length > 0)) continue;
+        const bx = Math.floor(node.x);
+        const by = Math.floor(node.y);
+        const bz = Math.floor(node.z);
+        const atCur = bot.blockAt(new Vec3(bx, by, bz));
+        const below = bot.blockAt(new Vec3(bx, by - 1, bz));
+        if (isOpenPortalBlock(below)) {
+          const center = computeOpenPortalCenter(below, bx, by - 1, bz);
+          node.x = center.x;
+          node.y = center.y;
+          node.z = center.z;
+        } else if (isOpenPortalBlock(atCur)) {
+          const center = computeOpenPortalCenter(atCur, bx, by, bz);
+          node.x = center.x;
+          node.y = center.y;
+          node.z = center.z;
+        }
+      }
+    };
+
+    if (typeof bot.pathfinder.getPathFromTo === 'function' && !bot.pathfinder._openDoorPatched) {
+      bot.pathfinder._openDoorPatched = true;
+      const origGetPathFromTo = bot.pathfinder.getPathFromTo.bind(bot.pathfinder);
+      bot.pathfinder.getPathFromTo = function* (movements, startPos, goal, options) {
+        const gen = origGetPathFromTo(movements, startPos, goal, options);
+        for (const step of gen) {
+          if (step?.result?.path) fixOpenDoorWaypoints(step.result.path);
+          yield step;
+        }
+      };
+    }
+    if (typeof bot.on === 'function') {
+      bot.on('path_update', (results) => {
+        if (results?.path) fixOpenDoorWaypoints(results.path);
+      });
+    }
 
     this.movements = defaultMove;
     bot.pathfinder.setMovements(defaultMove);
