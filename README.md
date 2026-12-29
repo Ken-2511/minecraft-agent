@@ -11,9 +11,10 @@
 .
 ├── src/
 │   ├── bot.js               # 入口：连接服务器、公屏聊天监听、! 快捷指令
-│   ├── agent.js             # 大脑：OpenRouter API + 7 个核心工具（move / run_code / skill_library / memory_note / swarm / sleep / github_issue）
+│   ├── agent.js             # 大脑：OpenRouter API + 8 个核心工具（move / run_code / skill_library / memory_note / swarm / sleep / github_issue / ask_advisor）
 │   ├── swarm.js             # 猫猫分身管理：Linux fork 语义召唤分身小猫并发干活
 │   ├── issues.js            # GitHub Issues 自动工单追踪（去重、隐私脱敏、自动抓取故障现场）
+│   ├── advisor.js           # 「请教高人」只读教练（支持 Antigravity CLI `agy -p --mode plan` 或 OpenRouter）
 │   ├── sandbox.js           # 权限隔离沙箱（Node vm）+ 安全 require('./...') + 后台长期任务
 │   ├── controller.js        # 总控：安全寻路（避荷叶）、状态感知、持久化小本本
 │   └── modules/             # 极薄底层原语（仅协议与物理封装）
@@ -39,7 +40,7 @@
 
 ## 核心特性
 
-- **极简 7 工具 + CodeAct**：大脑面对 7 个核心工具（`move`、`run_code`、`skill_library`、`memory_note`、`swarm`、`sleep`、`github_issue`），支持主动休眠（最长 55 分钟、消息毫秒级唤醒）、5 秒自动续行心跳，以及遇到框架 Bug 时自动去重提报 GitHub Issues。
+- **极简 8 工具 + CodeAct**：大脑面对 8 个核心工具（`move`、`run_code`、`skill_library`、`memory_note`、`swarm`、`sleep`、`github_issue`、`ask_advisor`），支持主动休眠（最长 55 分钟、消息毫秒级唤醒）、5 秒自动续行心跳、遇到框架 Bug 自动去重提报 GitHub Issues，以及卡住时呼叫只读「老手高人」（`agy -p --mode plan`）翻源码出谋划策。
 - **Linux `fork()` 分身协作**：遇到并行大工程或多项任务时，主猫猫按需 `swarm(fork)` 召唤 `MaoMao1~MaoMao10` 分身小猫——分身继承主猫当前完整记忆与 `session_id`（首轮即复用热 KV 缓存），并发独立干活并在完工后自动汇报，主猫可随时 `tell` 中途调度或 `dismiss` 遣散。
 - **技能自由组合（`require('./...')`）**：技能统一采用带顶部注释的 `.js` 文件，返回纯 JSON 数据，支持技能间通过受限 `require('./技能名')` 复用（如 `farm_wheat_near_water.js` 直接复用 `find_nearest_water.js`）。
 - **轻量权限隔离沙箱**：Agent 生成的代码运行在受控 `vm` 上下文中，屏蔽 `fs` / `process` / `fetch` / `import` / `export`，`require` 严格锁死在 `skills/` 目录内。

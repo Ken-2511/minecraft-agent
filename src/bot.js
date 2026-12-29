@@ -8,6 +8,7 @@ const { CodeSandbox } = require('./sandbox');
 const { AgentBrain } = require('./agent');
 const { SwarmManager } = require('./swarm');
 const { IssueTracker } = require('./issues');
+const { Advisor } = require('./advisor');
 
 const CONFIG = {
   host: process.env.MC_HOST || '127.0.0.1',
@@ -38,6 +39,11 @@ const CONFIG = {
   swarmMaxWorkers: Number(process.env.SWARM_MAX_WORKERS) || 10,
   githubRepo: process.env.GITHUB_REPO || '',
   githubToken: process.env.GITHUB_TOKEN || '',
+  advisorBackend: process.env.ADVISOR_BACKEND || '',
+  advisorModel: process.env.ADVISOR_MODEL || '',
+  advisorBin: process.env.ADVISOR_BIN || '',
+  advisorMaxPerHour: Number(process.env.ADVISOR_MAX_PER_HOUR) || 10,
+  advisorTimeoutSec: Number(process.env.ADVISOR_TIMEOUT_SEC) || 120,
 };
 
 let freeChatMode = false;
@@ -83,6 +89,15 @@ function startBot() {
       botName: CONFIG.username,
       passiveBots: CONFIG.passiveBots,
     });
+    const advisor = new Advisor({
+      backend: CONFIG.advisorBackend,
+      model: CONFIG.advisorModel,
+      agyBin: CONFIG.advisorBin,
+      openrouterApiKey: CONFIG.openrouterApiKey,
+      openrouterBaseUrl: CONFIG.openrouterBaseUrl,
+      maxPerHour: CONFIG.advisorMaxPerHour,
+      timeoutSec: CONFIG.advisorTimeoutSec,
+    });
     swarm = new SwarmManager({
       host: CONFIG.host,
       port: CONFIG.port,
@@ -101,6 +116,7 @@ function startBot() {
         ownerName: CONFIG.owner,
         sandbox,
         issueTracker,
+        advisor,
         isWorker: true,
         persistHistory: false,
       }),
@@ -116,6 +132,7 @@ function startBot() {
       sandbox,
       swarm,
       issueTracker,
+      advisor,
       isWorker: false,
       persistHistory: true,
     });
@@ -209,7 +226,23 @@ function startBot() {
       const [arg1, arg2, arg3] = rest;
 
       if (cmd === 'help') {
-        chatSafe(bot, '指令: !come !follow !guard !stop !mine !craft !build !chest !smelt !torch !fish !hunt !lure !save !go !places !notes !skills !run !forget !give !inv !swarm !issues !model !compact !chat !reset');
+        chatSafe(bot, '指令: !come !follow !guard !stop !mine !craft !build !chest !smelt !torch !fish !hunt !lure !save !go !places !notes !skills !run !forget !give !inv !swarm !issues !advisor !model !compact !chat !reset');
+        return;
+      }
+      if (cmd === 'advisor') {
+        const st = brain.advisor?.getStatus();
+        if (!st) {
+          chatSafe(bot, '高人顾问未初始化~');
+          return;
+        }
+        if (arg1) {
+          brain.advisor.setModel(arg1);
+          chatSafe(bot, `已热切换高人模型为: ${brain.advisor.model} (${brain.advisor.backend})`);
+        } else {
+          chatSafe(bot, st.configured
+            ? `当前高人: ${st.model} (${st.backend}，本小时已请教 ${st.usedLastHour}/${st.maxPerHour} 次；!advisor <模型> 可热切换)`
+            : '高人顾问尚未启用（可安装 agy CLI 或在 .env 配 ADVISOR_MODEL）');
+        }
         return;
       }
       if (cmd === 'issues') {

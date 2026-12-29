@@ -5,7 +5,7 @@ const { SANDBOX_API_DOCS } = require('./sandbox');
 
 const HISTORY_FILE = path.join(__dirname, '..', 'history.json');
 
-// 7 crisp core tools (shared identically by Main Cat & forked workers for KV-cache prefix reuse)
+// 8 crisp core tools (shared identically by Main Cat & forked workers for KV-cache prefix reuse)
 const TOOL_DEFINITIONS = [
   {
     type: 'function',
@@ -126,6 +126,21 @@ const TOOL_DEFINITIONS = [
       },
     },
   },
+  {
+    type: 'function',
+    function: {
+      name: 'ask_advisor',
+      description: '请教“老手高人”（只读代码教练，可搜索本地源码与技能库帮你想破局办法）。严格节制：简单日常操作请自己完成，仅在连续受阻 2～3 次、复杂建筑/地形规划、不知道如何写出稳定脚本、或疑似踩到底层框架坑时调用。系统会自动附带你的坐标、背包、技能库与最近 5 轮工具调用现场，返回破局思路与可直接 run_code 的精简 JS 代码。',
+      parameters: {
+        type: 'object',
+        properties: {
+          question: { type: 'string', description: '必填：简洁说明你卡在哪一步、已经试过什么、需要高人帮你想什么' },
+          goal: { type: 'string', description: '可选：你最终要完成的任务目标' },
+        },
+        required: ['question'],
+      },
+    },
+  },
 ];
 
 const MAX_SLEEP_SECONDS = 55 * 60;
@@ -162,6 +177,7 @@ class AgentBrain {
     sandbox,
     swarm = null,
     issueTracker = null,
+    advisor = null,
     isWorker = false,
     persistHistory = true,
     autoWakeMs = DEFAULT_AUTO_WAKE_MS,
@@ -176,6 +192,7 @@ class AgentBrain {
     this.sandbox = sandbox;
     this.swarm = swarm;
     this.issueTracker = issueTracker;
+    this.advisor = advisor;
     this.isWorker = Boolean(isWorker);
     this.persistHistory = Boolean(persistHistory) && !this.isWorker;
     this.autoWakeMs = Math.max(50, Number(autoWakeMs) || DEFAULT_AUTO_WAKE_MS);
@@ -596,6 +613,20 @@ class AgentBrain {
           });
         }
         return { ok: false, error: `未知 github_issue 操作: ${a}（支持 list / create / comment）` };
+      }
+      case 'ask_advisor': {
+        if (!this.advisor) {
+          return { ok: false, error: '高人顾问未启用' };
+        }
+        return this.advisor.ask({
+          question: args.question,
+          goal: args.goal,
+          controller,
+          history: this.history,
+          sandbox: this.sandbox,
+          isWorker: this.isWorker,
+          currentModel: this.model,
+        });
       }
       default:
         return { ok: false, error: `未知工具: ${name}` };
