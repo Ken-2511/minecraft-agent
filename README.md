@@ -40,7 +40,7 @@
 - **轻量权限隔离沙箱**：Agent 生成的代码运行在受控 `vm` 上下文中，屏蔽 `fs` / `process` / `fetch` / `import` / `export`，`require` 严格锁死在 `skills/` 目录内。
 - **后台挂机不阻塞聊天**：`// @longRunning true` 技能在后台本地循环运行（零额外 API 费用），期间可随时聊天和询问进度，发 `!stop` 或派新任务随时打断。
 - **OpenRouter 任意切换模型**：零额外 LLM SDK 依赖，直接原生 `fetch` 对接 OpenRouter（或通过 `OPENROUTER_BASE_URL` 接本地 Ollama），游戏内发 `!model <模型ID>` 随时热切换。
-- **Append-Only 前缀缓存 + 自动压缩**：历史对话与工具记录严格只追加不修改，配合 `session_id` 粘性路由最大化 OpenRouter 缓存命中率；当 `usage.prompt_tokens` 超过阈值（默认 `100000`）时自动摘要压缩，也支持 `!compact` 手动压缩。
+- **Append-Only 前缀缓存 + 持久化恢复 + 自动压缩**：历史对话与工具记录严格只追加不修改并自动落盘 `history.json`（重启也能无缝续上记忆），配合 `session_id` 粘性路由最大化 OpenRouter 缓存命中率；当 `usage.prompt_tokens` 超过阈值（默认 `100000`）时自动摘要压缩，也支持 `!compact` 手动压缩。
 
 ## 快速开始
 

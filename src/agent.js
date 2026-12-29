@@ -1,5 +1,9 @@
 const crypto = require('crypto');
+const fs = require('fs');
+const path = require('path');
 const { SANDBOX_API_DOCS } = require('./sandbox');
+
+const HISTORY_FILE = path.join(__dirname, '..', 'history.json');
 
 // 4 crisp core tools (CodeAct-first architecture)
 const TOOL_DEFINITIONS = [
@@ -106,13 +110,73 @@ class AgentBrain {
     this.totalPromptTokens = 0;
     this.totalCachedTokens = 0;
     this.sessionCost = 0;
+    this.turnToken = 0;
+    this.pendingMessages = [];
     this.busy = false;
+    this.shouldResumeOnSpawn = false;
+    this.loadHistory();
+  }
+
+  clearPending() {
+    this.pendingMessages = [];
+  }
+
+  markStopped() {
+    this.turnToken++;
+    this.pendingMessages = [];
+    this.busy = false;
+    this.shouldResumeOnSpawn = false;
+    this.saveHistory();
+  }
+
+  loadHistory() {
+    try {
+      if (!fs.existsSync(HISTORY_FILE)) return;
+      const data = JSON.parse(fs.readFileSync(HISTORY_FILE, 'utf8'));
+      const msgs = Array.isArray(data?.history) ? data.history.filter((m) => m && typeof m.role === 'string') : [];
+      // Trim trailing incomplete messages so we never send a dangling user/tool_calls to OpenRouter
+      while (msgs.length > 0) {
+        const last = msgs[msgs.length - 1];
+        if ((last.role === 'assistant' && !last.tool_calls) || last.role === 'tool') break;
+        msgs.pop();
+      }
+      this.history = msgs;
+      if (typeof data?.sessionId === 'string' && data.sessionId.trim()) {
+        this.sessionId = data.sessionId.trim();
+      }
+      if (Number(data?.lastPromptTokens) > 0) {
+        this.lastPromptTokens = Number(data.lastPromptTokens);
+      }
+      this.shouldResumeOnSpawn = Boolean(data?.wasBusy && this.history.length > 0);
+      if (this.history.length > 0) {
+        console.log(`[Context] Restored ${this.history.length} msgs (~${this.lastPromptTokens} tok, session=${this.sessionId.slice(0, 8)}, resume=${this.shouldResumeOnSpawn})`);
+      }
+    } catch (e) {
+      console.warn('[Context] Failed to load history.json:', e?.message || e);
+    }
+  }
+
+  saveHistory() {
+    try {
+      const payload = {
+        sessionId: this.sessionId,
+        lastPromptTokens: this.lastPromptTokens,
+        wasBusy: Boolean(this.busy),
+        updatedAt: new Date().toISOString(),
+        history: this.history,
+      };
+      fs.writeFileSync(HISTORY_FILE, JSON.stringify(payload, null, 2));
+    } catch (e) {
+      console.warn('[Context] Failed to save history.json:', e?.message || e);
+    }
   }
 
   resetHistory() {
     this.history = [];
     this.lastPromptTokens = 0;
     this.sessionId = crypto.randomUUID();
+    this.shouldResumeOnSpawn = false;
+    this.saveHistory();
   }
 
   getUsageStats() {
@@ -140,7 +204,8 @@ class AgentBrain {
       `你是 Minecraft 游戏里的 AI 生存搭子，游戏 ID 是 ${this.botName}，主人都叫你「猫猫」，你的专属主人是 ${this.ownerName}。`,
       '性格：靠谱、聪明、可爱、带一点点猫猫的俏皮和护主感；回复简洁自然（1~2 句话、不超过 85 字，不要 Markdown 符号或换行）。',
       '你能看到公屏里其他玩家和友方机器人的近期发言，可以了解局势并与主人聊起，但绝对不要主动跟其他机器人聊天或喊话（避免死循环），始终只面向主人说话。',
-      '【铁律】严禁嘴上答应“这就去做/马上开始”却不调用任何工具！只要准备行动（包括收到主人递来的工具/材料后继续任务），必须在同一轮直接发出工具调用。',
+      '【沟通与协作】如果主人的指令不够清晰（如范围/材料/目标不明确）或缺少工具/材料需要主人帮忙，先简短问清楚再动手，不要盲目瞎猜；决定动手时，严禁只嘴上答应不调工具——请在发出工具调用的同一轮正文里，先用简短 1 句话告诉主人准备怎么做，任务中途（多步推进或较长代码内适当用 api.say）也简短报一下当前进展或遇到的情况，让主人随时心里有数。',
+      '【任务时长原则】不建议一次性执行超过 1 分钟的代码！大工程请拆成小批次/阶段执行，每段控制在 1 分钟内跑完并向主人汇报进展；只有主人明确要求“一直守着/挂机/持续等待”时，才把 longRunning 设为 true。',
       '【后台任务与记忆】如果当前正在跑后台任务（如守田）而主人只是闲聊、问进度或记笔记，直接回复或用 memory_note 即可，不要调用移动/动作工具以免打断后台任务；遇到长期约定（箱子分工、主人偏好等）主动用 memory_note 记进小本本。',
       '【CodeAct 能力】简单移动/地标用 move；挖矿/盖房/插火把/打猎/引动物/种田/守田等全部在 skills/ 技能库中，优先直接 skill_library:run（传入 argsJson）或在 run_code 里 require(\'./技能名\') 组合调用；原子操作（合成/箱子/熔炉/丢物/吃/睡/打怪/护卫/钓鱼/单格挖放）用 run_code 调 api.*。所有方块/物品/生物参数必须传标准 Minecraft 英文 ID（如 oak_log、iron_ore、wheat_seeds、chicken，或英文数组），切勿传中文方块名，也不要写 import/export。技能代码最后直接 return 简洁 JSON 对象。',
       SANDBOX_API_DOCS,
@@ -256,6 +321,7 @@ class AgentBrain {
     ];
     this.lastPromptTokens = 0;
     this.sessionId = crypto.randomUUID();
+    this.saveHistory();
     console.log(`[Context Compact] ${beforeMessages} msgs (~${beforeTokens} tok) -> 2 msgs (new session=${this.sessionId.slice(0, 8)})`);
     return { ok: true, beforeMessages, beforeTokens, summary };
   }
@@ -309,11 +375,16 @@ class AgentBrain {
       return;
     }
     if (this.busy) {
-      onReply('我正忙着上一个任务呢，发 !stop 可以立刻打断我！');
+      if (this.pendingMessages.length < 10) this.pendingMessages.push(userMessage);
+      onReply('收到啦主人，我做完手头这一小步就立刻看你说的~（急停发 !stop）');
       return;
     }
 
     this.busy = true;
+    const myTurn = ++this.turnToken;
+    // Clear any leftover cancelled flag from a previous !stop so this new turn runs normally
+    controller.cancelled = false;
+    this.saveHistory();
     try {
       const status = controller.getStatus();
       const chatSnippet = recentPublicChat?.length ? ` [近期公屏: ${recentPublicChat.join(' | ')}]` : '';
@@ -331,18 +402,22 @@ class AgentBrain {
       this.history.push({ role: 'user', content: contextualInput });
 
       const systemMsg = { role: 'system', content: this.buildSystemInstruction() };
-      const MAX_STEPS = 24;
 
-      for (let step = 0; step < MAX_STEPS; step++) {
-        if (controller.cancelled && step > 0) return;
+      // Unlimited steps until task completes naturally or user sends !stop
+      for (let step = 0; ; step++) {
+        if ((controller.cancelled || this.turnToken !== myTurn) && step > 0) return;
 
         const assistantMsg = await this.callOpenRouter([systemMsg, ...this.history]);
+        if (controller.cancelled || this.turnToken !== myTurn) return;
         const toolCalls = Array.isArray(assistantMsg.tool_calls) ? assistantMsg.tool_calls : [];
 
         if (toolCalls.length > 0) {
+          const preReply = String(assistantMsg.content || '').trim();
+          if (preReply) onReply(preReply);
+
           const toolResults = [];
           for (const call of toolCalls) {
-            if (controller.cancelled) {
+            if (controller.cancelled || this.turnToken !== myTurn) {
               toolResults.push({
                 role: 'tool',
                 tool_call_id: call.id,
@@ -372,15 +447,58 @@ class AgentBrain {
             { role: 'assistant', content: assistantMsg.content || '', tool_calls: toolCalls },
             ...toolResults
           );
+          this.saveHistory();
+
+          // Mid-task auto-compaction if an unlimited run crosses compactTokenThreshold
+          if (
+            !controller.cancelled &&
+            this.turnToken === myTurn &&
+            this.lastPromptTokens >= this.compactTokenThreshold &&
+            this.history.length >= 6
+          ) {
+            const c = await this.compactHistory().catch((e) => {
+              console.warn('[Auto-Compact Error]', e?.message || e);
+              return null;
+            });
+            if (c?.ok && !c.skipped) {
+              this.history.push({
+                role: 'user',
+                content: '上下文已自动压缩为前情摘要，请根据摘要继续完成刚才未做完的任务（不要重复已完成的部分）。',
+              });
+              this.saveHistory();
+            }
+          }
+          // Drain any mid-task owner messages cleanly (strictly append-only, keeps KV cache intact)
+          if (this.pendingMessages.length > 0 && !controller.cancelled && this.turnToken === myTurn) {
+            const queued = this.pendingMessages.splice(0);
+            this.history.push({
+              role: 'user',
+              content: `[主人中途插话] ${this.ownerName}说: ${queued.join(' | ')}`,
+            });
+            this.saveHistory();
+          }
           continue;
         }
 
         const replyText = String(assistantMsg.content || '').trim();
         if (replyText) {
           this.history.push({ role: 'assistant', content: replyText });
+          this.saveHistory();
           onReply(replyText);
         } else {
           this.history.push({ role: 'assistant', content: '好哒~' });
+          this.saveHistory();
+        }
+
+        // If owner spoke while the final reply was being generated, immediately handle it next step
+        if (this.pendingMessages.length > 0 && !controller.cancelled && this.turnToken === myTurn) {
+          const queued = this.pendingMessages.splice(0);
+          this.history.push({
+            role: 'user',
+            content: `[主人新消息] ${this.ownerName}说: ${queued.join(' | ')}`,
+          });
+          this.saveHistory();
+          continue;
         }
 
         // Auto-compact once exact prompt_tokens crosses threshold (after replying so zero added reply latency)
@@ -389,8 +507,6 @@ class AgentBrain {
         }
         return;
       }
-
-      onReply('这串超长任务已经执行 24 步啦，我先歇一口气向你汇报！');
     } catch (err) {
       // Roll back dangling unresponded user message if API failed on step 0
       if (this.history.length > 0 && this.history[this.history.length - 1].role === 'user') {
@@ -408,7 +524,10 @@ class AgentBrain {
         onReply('哎呀我脑瓜刚刚卡了一下，再试一次或者用 !help 快捷指令吧！');
       }
     } finally {
-      this.busy = false;
+      if (this.turnToken === myTurn) {
+        this.busy = false;
+        this.saveHistory();
+      }
     }
   }
 }

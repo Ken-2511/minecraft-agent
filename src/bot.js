@@ -81,9 +81,26 @@ function startBot() {
     });
 
     console.log(`[Bot] Spawned at ${bot.entity.position.toString()} (v${bot.version}, skills=${sandbox.listSkills().length})`);
-    setTimeout(() => {
-      chatSafe(bot, `嗨 ${CONFIG.owner}！升级版猫猫 ${CONFIG.username} 上线啦~ 直接喊“猫猫”跟我聊或派活，或 !help 看指令！`);
-    }, 1000);
+    if (brain.shouldResumeOnSpawn) {
+      brain.shouldResumeOnSpawn = false;
+      setTimeout(() => {
+        console.log('[Bot] Auto-resuming interrupted task...');
+        lastOwnerEngageAt = Date.now();
+        brain.handleMessage(
+          controller,
+          '[系统提示] 你刚刚重连/重启回到游戏，请结合前情记忆无缝继续刚才正在做的任务。',
+          recentPublicChat,
+          (reply) => {
+            lastOwnerEngageAt = Date.now();
+            chatSafe(bot, reply);
+          }
+        );
+      }, 1500);
+    } else {
+      setTimeout(() => {
+        chatSafe(bot, `嗨 ${CONFIG.owner}！升级版猫猫 ${CONFIG.username} 上线啦~ 直接喊“猫猫”跟我聊或派活，或 !help 看指令！`);
+      }, 1000);
+    }
 
     foodInterval = setInterval(async () => {
       if (!controller || bot.food > 14) return;
@@ -124,7 +141,7 @@ function startBot() {
       }
       if (cmd === 'stop') {
         const res = controller.stopAll();
-        brain.busy = false;
+        brain.markStopped();
         chatSafe(bot, res.message);
         return;
       }

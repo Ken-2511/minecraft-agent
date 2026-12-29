@@ -8,6 +8,7 @@ node_modules/
 # Personal runtime state & automatic backups
 waypoints.json
 notes.json
+history.json
 skills/.backups/
 
 # Local launcher scripts & custom skins
