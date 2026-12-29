@@ -1,3 +1,4 @@
+const { Vec3 } = require('vec3');
 const { goals } = require('mineflayer-pathfinder');
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -65,26 +66,48 @@ module.exports = {
     return { ok: true, message: `已经丢给 ${targetName}：${dropped.join('、')}。` };
   },
 
-  async useChest(action = 'list', itemQuery = 'all', count = 0) {
-    const chestIds = ['chest', 'trapped_chest', 'barrel']
+  async useChest(action = 'list', itemQuery = 'all', count = 0, opts = {}) {
+    const chestNames = new Set(['chest', 'trapped_chest', 'barrel']);
+    const chestIds = [...chestNames]
       .map((n) => this.mcData.blocksByName[n]?.id)
       .filter((id) => id !== undefined);
-    const chestBlock = this.bot.findBlock({ matching: chestIds, maxDistance: 24 });
-    if (!chestBlock) return { ok: false, error: '周围 24 格内没有找到箱子或木桶。' };
 
+    let chestBlock = null;
+    if (opts?.at) {
+      const ax = Array.isArray(opts.at) ? opts.at[0] : opts.at.x;
+      const ay = Array.isArray(opts.at) ? opts.at[1] : opts.at.y;
+      const az = Array.isArray(opts.at) ? opts.at[2] : opts.at.z;
+      const pos = new Vec3(Math.floor(ax), Math.floor(ay), Math.floor(az));
+      const b = this.bot.blockAt(pos);
+      if (!b || !chestNames.has(b.name)) {
+        return {
+          ok: false,
+          reason: 'not_a_chest',
+          at: { x: pos.x, y: pos.y, z: pos.z },
+          found: b?.name || 'air',
+          error: `指定坐标 (${pos.x},${pos.y},${pos.z}) 不是箱子或木桶（实际为 ${b?.name || 'air'}）。`,
+        };
+      }
+      chestBlock = b;
+    } else {
+      chestBlock = this.bot.findBlock({ matching: chestIds, maxDistance: 24 });
+      if (!chestBlock) return { ok: false, reason: 'no_chest_nearby', error: '周围 24 格内没有找到箱子或木桶。' };
+    }
+
+    const chestAt = { x: chestBlock.position.x, y: chestBlock.position.y, z: chestBlock.position.z };
     this.cancelCurrentTask();
     this.cancelled = false;
     this.mode = 'busy';
     let container = null;
     try {
-      await this.gotoGoal(new goals.GoalNear(chestBlock.position.x, chestBlock.position.y, chestBlock.position.z, 3), 12000);
+      await this.gotoGoal(new goals.GoalNear(chestAt.x, chestAt.y, chestAt.z, 3), 12000);
       container = await this.bot.openContainer(chestBlock);
       const act = String(action || 'list').toLowerCase();
 
       if (act === 'list') {
         const summary = {};
         for (const it of container.containerItems()) summary[it.name] = (summary[it.name] || 0) + it.count;
-        return { ok: true, items: summary, message: `箱子里有：${Object.entries(summary).map(([k, v]) => `${k}x${v}`).join('、') || '空的'}` };
+        return { ok: true, at: chestAt, items: summary, message: `箱子里有：${Object.entries(summary).map(([k, v]) => `${k}x${v}`).join('、') || '空的'}` };
       }
 
       const q = String(itemQuery || 'all').trim().toLowerCase();
@@ -104,7 +127,7 @@ module.exports = {
             await sleep(120);
           }
         }
-        return moved.length ? { ok: true, moved } : { ok: false, error: `Chest does not contain ${itemQuery}` };
+        return moved.length ? { ok: true, at: chestAt, moved } : { ok: false, at: chestAt, reason: 'item_not_in_chest', error: `Chest does not contain ${itemQuery}` };
       }
 
       if (act === 'store' || act === 'deposit') {
@@ -118,12 +141,12 @@ module.exports = {
             await sleep(120);
           }
         }
-        return moved.length ? { ok: true, moved } : { ok: false, error: `Inventory does not contain ${itemQuery}` };
+        return moved.length ? { ok: true, at: chestAt, moved } : { ok: false, at: chestAt, reason: 'item_not_in_inventory', error: `Inventory does not contain ${itemQuery}` };
       }
 
-      return { ok: false, error: `未知箱子操作：${action}（支持 list / take / store）` };
+      return { ok: false, at: chestAt, error: `未知箱子操作：${action}（支持 list / take / store）` };
     } catch (e) {
-      return { ok: false, error: `操作箱子失败：${e.message}` };
+      return { ok: false, at: chestAt, error: `操作箱子失败：${e.message}` };
     } finally {
       try { container?.close(); } catch {}
       this.mode = 'idle';

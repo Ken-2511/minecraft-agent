@@ -27,10 +27,10 @@ const FORBIDDEN_PATTERNS = [
 
 const SANDBOX_API_DOCS = `
 调用 run_code(code, saveAsName?, description?, longRunning?, argsJson?) 时，code 是纯 JS 代码（禁止 process/fs/fetch/eval/import/export），所有方块/物品/生物参数请直接传标准 Minecraft 英文 ID（单个字符串如 'oak_log' 或数组如 ['oak_log','birch_log']），可直接使用 args、require('./技能名')（不要写 import）和以下原子 api（带 async 必须 await），最后直接 return 简洁 JSON 数据对象：
-- 状态/感知: api.getPos() | api.getMotionState() -> {pos, blockPos, onGround, inWater} | api.getOwnerPos() | api.getInventory() | api.heldItem() | api.getPlace(name) | api.blockAt(x,y,z) -> {name, boundingBox, metadata, properties, light}（成熟小麦: name==='wheat' && (Number(properties?.age)===7 || metadata===7)） | api.findBlocks(ids, maxDist=24, count=64)（上限128） | api.findEntities(maxDist=24) -> [{id,name,type,x,y,z,dist}] | api.isCancelled() | api.timeLeftMs() | api.setStatus(text)
+- 状态/感知: api.getPos() | api.getMotionState() -> {pos, blockPos, onGround, inWater} | api.getOwnerPos() | api.getInventory() | api.heldItem() | api.getPlace(name) | api.blockAt(x,y,z) -> {name, boundingBox, metadata, properties, light}（成熟小麦: name==='wheat' && (Number(properties?.age)===7 || metadata===7)） | api.findBlocks(ids, maxDist=24, count=64)（上限128） | api.findEntities(maxDist=24) -> [{id,name,type,item?,count?,x,y,z,dist}] | api.isCancelled() | api.timeLeftMs() | api.setStatus(text)
 - 移动/动作: await api.goto(x,y,z, range=1.5, {timeoutMs}?) -> {ok, reason, start, end, distance}（支持目标格占用预检） | await api.gotoXZ(x,z, {timeoutMs}?) -> {ok, reason, start, end, distance} | await api.goToPlace(name) | await api.come() | await api.lookAt(x,y,z) | await api.jump() | await api.sneak(bool) | await api.swingArm() | await api.spin(turns=1) | await api.sleep(ms) | api.say(text)
-- 方块/交互: await api.equip(itemId) | await api.unequip() | await api.digAt(x,y,z) -> bool（自动抬头挖树与防弹回） | await api.collectDrops(radius=6) | await api.placeBlock(x,y,z, itemId='') -> {ok, reason, before, after}（显式指定 itemId 时绝不偷偷用其他方块替代！） | await api.useItemOnBlock(x,y,z, itemId)（开垦/播种/右键方块）
-- 协议/生存原子能力: await api.craft(itemId, count) -> {ok, produced, consumed}（合成后校验真实背包增量） | await api.give(itemIdOrAll, count) | await api.chest(act, itemIdOrAll, count) | await api.smelt(itemId, count, fuelId='') | await api.eat() | await api.sleepInBed() | await api.attack(mobId='') | await api.attackEntity(id) | api.setGuard(bool) | await api.fish(count=3) | api.Vec3
+- 方块/交互: await api.equip(itemId) | await api.unequip() | await api.digAt(x,y,z) -> bool（自动抬头挖树与防弹回） | await api.collectDrops(radius=6) | await api.placeBlock(x,y,z, itemId='', {noMove}?) -> {ok, reason, before, after}（严格匹配 itemId 不乱替代；失败细分 missing_item/not_equipped/out_of_reach/no_support/player_in_way/occupied） | await api.useItemOnBlock(x,y,z, itemId)（开垦/播种/右键方块）
+- 协议/生存原子能力: await api.craft(itemId, runs=1) -> {ok, status, requestedRuns, completedRuns, produced, consumed, unexpected?}（runs=配方执行次数，如 craft('oak_planks',4) 执行4次产16块；内部安全逐次合成，成功/失败均带真实库存对账） | await api.give(itemIdOrAll, count) | await api.chest(act, itemIdOrAll, count, {at:{x,y,z}}?) -> {ok, at, ...} | await api.smelt(itemId, count, fuelId='') | await api.eat() | await api.sleepInBed() | await api.attack(mobId='') | await api.attackEntity(id) | api.setGuard(bool) | await api.fish(count=3) | api.Vec3
 - 复用技能: const fn = require('./find_nearest_water'); const w = await fn({ radius: 32 });（工具模块可用 module.exports = { ... } 导出）
 - 后台挂机: 守田/巡逻等持续任务传 longRunning: true（后台运行不阻塞聊天，零 API 费用，循环里用 await api.sleep(5000)、api.setStatus(...) 并检查 if (api.isCancelled()) return { stopped: true };）。
 `.trim();
@@ -360,13 +360,24 @@ class CodeSandbox {
 
         // Precheck target standability when caller asks to stand tightly on a specific block (range <= 1.2)
         if (r <= 1.2) {
+          const isOpenPortal = (blk) => {
+            if (!blk || !blk.name) return false;
+            const isDoorOrGate = (blk.name.endsWith('_door') && !blk.name.endsWith('trapdoor')) || blk.name.endsWith('_fence_gate');
+            if (!isDoorOrGate) return false;
+            try {
+              const props = typeof blk.getProperties === 'function' ? blk.getProperties() : blk.properties;
+              return props?.open === true || props?.open === 'true';
+            } catch {
+              return false;
+            }
+          };
           const feetBlk = bot.blockAt(new Vec3(tx, ty, tz));
           const headBlk = bot.blockAt(new Vec3(tx, ty + 1, tz));
           const floorBlk = bot.blockAt(new Vec3(tx, ty - 1, tz));
-          if (feetBlk && feetBlk.boundingBox === 'block') {
+          if (feetBlk && feetBlk.boundingBox === 'block' && !isOpenPortal(feetBlk)) {
             return { ok: false, reason: 'target_occupied', block: feetBlk.name, start, end: start, distance: distTo(start) };
           }
-          if (headBlk && headBlk.boundingBox === 'block') {
+          if (headBlk && headBlk.boundingBox === 'block' && !isOpenPortal(headBlk)) {
             return { ok: false, reason: 'no_headroom', block: headBlk.name, start, end: start, distance: distTo(start) };
           }
           if (r <= 0.8 && floorBlk && floorBlk.boundingBox !== 'block' && floorBlk.name !== 'water') {
@@ -477,9 +488,9 @@ class CodeSandbox {
       collectDrops: async (radius = 6) => {
         await controller.collectNearbyDrops(Math.min(10, Number(radius) || 6));
       },
-      placeBlock: async (x, y, z, materialQuery = '') => {
+      placeBlock: async (x, y, z, materialQuery = '', opts = {}) => {
         const tx = Math.floor(x), ty = Math.floor(y), tz = Math.floor(z);
-        const res = await controller.placeSingleBlockAt(new Vec3(tx, ty, tz), materialQuery);
+        const res = await controller.placeSingleBlockAt(new Vec3(tx, ty, tz), materialQuery, opts);
         recordOp({ op: 'place', target: [tx, ty, tz], ok: Boolean(res?.ok), after: res?.after, reason: res?.reason });
         return res;
       },
@@ -522,11 +533,11 @@ class CodeSandbox {
       },
       craft: async (q, c = 1) => {
         const res = await this.runSubAction(controller, isCancelled, () => controller.craftItem(q, c));
-        recordOp({ op: 'craft', target: q, ok: Boolean(res?.ok), produced: res?.produced, reason: res?.reason });
+        recordOp({ op: 'craft', target: q, ok: Boolean(res?.ok), status: res?.status, produced: res?.produced, reason: res?.reason });
         return res;
       },
       give: (q = 'all', c = 0, target = '') => this.runSubAction(controller, isCancelled, () => controller.giveItems(q, c, target || controller.ownerName)),
-      chest: (a = 'list', q = 'all', c = 0) => this.runSubAction(controller, isCancelled, () => controller.useChest(a, q, c)),
+      chest: (a = 'list', q = 'all', c = 0, opts = {}) => this.runSubAction(controller, isCancelled, () => controller.useChest(a, q, c, opts)),
       smelt: (q = '', c = 0, fuel = '') => this.runSubAction(controller, isCancelled, () => controller.smeltItems(q, c, fuel)),
       eat: () => controller.eatFood(),
       sleepInBed: () => controller.sleepInBed(),

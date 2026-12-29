@@ -168,7 +168,7 @@ module.exports = {
     return null;
   },
 
-  async placeSingleBlockAt(targetPos, materialQuery = '') {
+  async placeSingleBlockAt(targetPos, materialQuery = '', opts = {}) {
     const existing = this.bot.blockAt(targetPos);
     const beforeName = existing?.name || 'unknown';
     if (!existing || !REPLACEABLE.has(existing.name)) {
@@ -198,8 +198,10 @@ module.exports = {
       return { ok: false, reason: 'no_support', before: beforeName, after: beforeName };
     }
 
-    const dist = this.bot.entity.position.distanceTo(targetPos);
-    if (dist > 4.2 || dist < 1.35) {
+    const center = targetPos.offset(0.5, 0.5, 0.5);
+    const feetDist = this.bot.entity.position.distanceTo(targetPos);
+    const eyeDist = this.getEyePos().distanceTo(center);
+    if (!opts?.noMove && (eyeDist > 4.3 || feetDist < 1.35)) {
       try {
         await this.gotoGoal(new goals.GoalNear(targetPos.x + 2, targetPos.y, targetPos.z + 2, 2), 6000);
       } catch {
@@ -207,6 +209,17 @@ module.exports = {
           await this.gotoGoal(new goals.GoalNear(targetPos.x - 2, targetPos.y, targetPos.z - 2, 2), 5000);
         } catch {}
       }
+    }
+
+    const curEyeDist = this.getEyePos().distanceTo(center);
+    if (curEyeDist > 4.6) {
+      return {
+        ok: false,
+        reason: 'out_of_reach',
+        distance: Number(curEyeDist.toFixed(2)),
+        before: beforeName,
+        after: beforeName,
+      };
     }
 
     const bp = this.bot.entity.position;
@@ -220,7 +233,32 @@ module.exports = {
     }
 
     try {
-      await this.bot.equip(mat, 'hand');
+      let held = this.bot.heldItem;
+      if (!held || held.name !== mat.name) {
+        await this.bot.equip(mat, 'hand');
+        await sleep(80);
+        held = this.bot.heldItem;
+        if (!held || held.name !== mat.name) {
+          const freshMat = this.findBuildingMaterial(mat.name);
+          if (!freshMat) {
+            return { ok: false, reason: 'missing_item', item: mat.name, before: beforeName, after: beforeName };
+          }
+          await this.bot.equip(freshMat, 'hand');
+          await sleep(100);
+          held = this.bot.heldItem;
+        }
+      }
+      if (!held || held.name !== mat.name) {
+        return {
+          ok: false,
+          reason: 'not_equipped',
+          item: mat.name,
+          held: held?.name || null,
+          before: beforeName,
+          after: beforeName,
+        };
+      }
+
       await Promise.race([
         this.bot.placeBlock(refBlock, faceVec),
         new Promise((_, rej) => setTimeout(() => rej(new Error('放置超时')), 3500)),
@@ -235,9 +273,15 @@ module.exports = {
       return { ok: true, placed: afterName, before: beforeName, after: afterName };
     } catch (e) {
       const afterBlock = this.bot.blockAt(targetPos);
+      const msg = String(e?.message || 'place_failed');
+      let reason = 'place_failed';
+      if (msg.includes('must be holding')) reason = 'not_equipped';
+      else if (msg.includes('超时') || msg.includes('timeout')) reason = 'timeout';
+      else if (msg.includes('No block has been placed')) reason = 'not_confirmed';
       return {
         ok: false,
-        reason: String(e?.message || 'place_failed'),
+        reason,
+        error: msg,
         item: mat.name,
         before: beforeName,
         after: afterBlock?.name || beforeName,
@@ -245,17 +289,40 @@ module.exports = {
     }
   },
 
-  async craftItem(itemQuery, count = 1) {
-    const qty = Math.max(1, Math.min(64, Number(count) || 1));
+  async craftItem(itemQuery, countOrOpts = 1) {
+    const rawRuns = typeof countOrOpts === 'object' && countOrOpts !== null
+      ? (countOrOpts.runs ?? countOrOpts.count ?? 1)
+      : countOrOpts;
+    const requestedRuns = Math.max(1, Math.min(64, Number(rawRuns) || 1));
     const candidateNames = toIds(itemQuery).filter((n) => this.mcData.itemsByName[n]);
     if (candidateNames.length === 0) {
-      return { ok: false, reason: 'unknown_item', error: `Unknown Minecraft item ID: ${itemQuery}` };
+      return {
+        ok: false,
+        status: 'failed',
+        reason: 'unknown_item',
+        requestedRuns,
+        completedRuns: 0,
+        produced: {},
+        consumed: {},
+        error: `Unknown Minecraft item ID: ${itemQuery}`,
+      };
     }
 
     const snapshotInv = () => {
       const m = {};
       for (const it of this.bot.inventory.items()) m[it.name] = (m[it.name] || 0) + it.count;
       return m;
+    };
+    const diffInv = (before, after) => {
+      const produced = {};
+      const consumed = {};
+      const allKeys = new Set([...Object.keys(before), ...Object.keys(after)]);
+      for (const k of allKeys) {
+        const diff = (after[k] || 0) - (before[k] || 0);
+        if (diff > 0) produced[k] = diff;
+        else if (diff < 0) consumed[k] = -diff;
+      }
+      return { produced, consumed };
     };
 
     let tableBlock = this.bot.findBlock({
@@ -301,39 +368,102 @@ module.exports = {
       }
       if (!recipes || recipes.length === 0) continue;
 
+      const startInv = snapshotInv();
+      let completedRuns = 0;
+      let stopReason = null;
+      let errMsg = null;
+
       try {
         if (useTable) {
           await this.gotoGoal(new goals.GoalNear(useTable.position.x, useTable.position.y, useTable.position.z, 3), 12000);
         }
-        const beforeInv = snapshotInv();
-        await this.bot.craft(recipes[0], qty, useTable);
-        await sleep(150);
-        const afterInv = snapshotInv();
 
-        const produced = {};
-        const consumed = {};
-        const allKeys = new Set([...Object.keys(beforeInv), ...Object.keys(afterInv)]);
-        for (const k of allKeys) {
-          const diff = (afterInv[k] || 0) - (beforeInv[k] || 0);
-          if (diff > 0) produced[k] = diff;
-          else if (diff < 0) consumed[k] = -diff;
+        // Execute 1 recipe run at a time with server sync & delta reconciliation to avoid 2x2/ViaProxy slot desync
+        for (let i = 0; i < requestedRuns; i++) {
+          if (this.cancelled) {
+            stopReason = 'cancelled';
+            break;
+          }
+          const stepRecipes = this.bot.recipesFor(itemDef.id, null, 1, useTable);
+          if (!stepRecipes || stepRecipes.length === 0) {
+            stopReason = completedRuns > 0 ? 'insufficient_materials' : 'missing_materials_or_table';
+            break;
+          }
+
+          const stepBefore = snapshotInv();
+          await this.bot.craft(stepRecipes[0], 1, useTable);
+          await sleep(160);
+          const stepAfter = snapshotInv();
+          const stepDiff = diffInv(stepBefore, stepAfter);
+
+          const unexpectedStep = {};
+          for (const [k, v] of Object.entries(stepDiff.produced)) {
+            if (k !== name) unexpectedStep[k] = v;
+          }
+          if (Object.keys(unexpectedStep).length > 0) {
+            stopReason = 'unexpected_output';
+            errMsg = `合成 ${name} 第 ${i + 1} 次出现非预期产物: ${JSON.stringify(unexpectedStep)}，已立即停止`;
+            if ((stepDiff.produced[name] || 0) > 0) completedRuns++;
+            break;
+          }
+          if ((stepDiff.produced[name] || 0) <= 0) {
+            stopReason = 'not_confirmed';
+            errMsg = `合成 ${name} 第 ${i + 1} 次未在背包确认到产物，已停止`;
+            break;
+          }
+          completedRuns++;
         }
-        if ((produced[name] || 0) <= 0) {
-          return {
-            ok: false,
-            reason: 'not_confirmed',
-            item: name,
-            produced,
-            consumed,
-            error: `合成 ${name} 未在背包中确认到成品`,
-          };
-        }
-        return { ok: true, item: name, produced, consumed };
       } catch (e) {
-        return { ok: false, reason: 'craft_failed', error: `合成 ${name} 失败：${e.message}` };
+        await sleep(180);
+        stopReason = 'craft_failed';
+        errMsg = `合成 ${name} 第 ${completedRuns + 1} 次失败：${e.message}`;
       }
+
+      const endInv = snapshotInv();
+      const { produced, consumed } = diffInv(startInv, endInv);
+      const unexpected = {};
+      for (const [k, v] of Object.entries(produced)) {
+        if (k !== name) unexpected[k] = v;
+      }
+      const hasUnexpected = Object.keys(unexpected).length > 0;
+      const producedTarget = produced[name] || 0;
+
+      if (!stopReason && !hasUnexpected && completedRuns === requestedRuns && producedTarget > 0) {
+        return {
+          ok: true,
+          status: 'ok',
+          item: name,
+          requestedRuns,
+          completedRuns,
+          produced,
+          consumed,
+        };
+      }
+
+      const isPartial = completedRuns > 0 || producedTarget > 0;
+      return {
+        ok: false,
+        status: isPartial ? 'partial' : 'failed',
+        reason: stopReason || (hasUnexpected ? 'unexpected_output' : 'not_confirmed'),
+        item: name,
+        requestedRuns,
+        completedRuns,
+        produced,
+        consumed,
+        ...(hasUnexpected ? { unexpected } : {}),
+        ...(errMsg ? { error: errMsg } : {}),
+      };
     }
 
-    return { ok: false, reason: 'missing_materials_or_table', error: `材料不足或附近缺少工作台，无法合成“${itemQuery}”。` };
+    return {
+      ok: false,
+      status: 'failed',
+      reason: 'missing_materials_or_table',
+      requestedRuns,
+      completedRuns: 0,
+      produced: {},
+      consumed: {},
+      error: `材料不足或附近缺少工作台，无法合成“${itemQuery}”。`,
+    };
   },
 };

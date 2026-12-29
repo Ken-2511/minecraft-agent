@@ -7,6 +7,7 @@ const { BotController, chatSafe } = require('./controller');
 const { CodeSandbox } = require('./sandbox');
 const { AgentBrain } = require('./agent');
 const { SwarmManager } = require('./swarm');
+const { IssueTracker } = require('./issues');
 
 const CONFIG = {
   host: process.env.MC_HOST || '127.0.0.1',
@@ -35,6 +36,8 @@ const CONFIG = {
   compactTokens: Number(process.env.COMPACT_TOKENS) || 100000,
   swarmPrefix: process.env.SWARM_PREFIX || 'MaoMao',
   swarmMaxWorkers: Number(process.env.SWARM_MAX_WORKERS) || 10,
+  githubRepo: process.env.GITHUB_REPO || '',
+  githubToken: process.env.GITHUB_TOKEN || '',
 };
 
 let freeChatMode = false;
@@ -73,6 +76,13 @@ function startBot() {
     const mcData = minecraftData(bot.version);
     controller = new BotController(bot, mcData, CONFIG.owner);
     sandbox = new CodeSandbox();
+    const issueTracker = new IssueTracker({
+      token: CONFIG.githubToken,
+      repo: CONFIG.githubRepo,
+      ownerName: CONFIG.owner,
+      botName: CONFIG.username,
+      passiveBots: CONFIG.passiveBots,
+    });
     swarm = new SwarmManager({
       host: CONFIG.host,
       port: CONFIG.port,
@@ -90,6 +100,7 @@ function startBot() {
         botName: workerName,
         ownerName: CONFIG.owner,
         sandbox,
+        issueTracker,
         isWorker: true,
         persistHistory: false,
       }),
@@ -104,6 +115,7 @@ function startBot() {
       ownerName: CONFIG.owner,
       sandbox,
       swarm,
+      issueTracker,
       isWorker: false,
       persistHistory: true,
     });
@@ -197,7 +209,23 @@ function startBot() {
       const [arg1, arg2, arg3] = rest;
 
       if (cmd === 'help') {
-        chatSafe(bot, '指令: !come !follow !guard !stop !mine !craft !build !chest !smelt !torch !fish !hunt !lure !save !go !places !notes !skills !run !forget !give !inv !swarm !model !compact !chat !reset');
+        chatSafe(bot, '指令: !come !follow !guard !stop !mine !craft !build !chest !smelt !torch !fish !hunt !lure !save !go !places !notes !skills !run !forget !give !inv !swarm !issues !model !compact !chat !reset');
+        return;
+      }
+      if (cmd === 'issues') {
+        if (!brain.issueTracker?.isConfigured()) {
+          chatSafe(bot, '尚未配置 GITHUB_REPO / GITHUB_TOKEN，请在 .env 中配置后重启~');
+          return;
+        }
+        const res = await brain.issueTracker.listOpen(10);
+        if (!res.ok) {
+          chatSafe(bot, `获取 GitHub Issues 失败: ${res.error}`);
+        } else if (res.count === 0) {
+          chatSafe(bot, '目前没有未关闭的 GitHub Issues，干干净净！');
+        } else {
+          const top = res.issues.slice(0, 5).map((i) => `#${i.number} ${i.title}`).join('；');
+          chatSafe(bot, `当前有 ${res.count} 个未关闭 Issue：${top}`);
+        }
         return;
       }
       if (cmd === 'stop') {

@@ -53,6 +53,24 @@ class BotController {
     if (mcData.blocksByName.lily_pad) {
       defaultMove.blocksToAvoid.add(mcData.blocksByName.lily_pad.id);
     }
+
+    // Treat already-open doors and fence gates as passable (prismarine-block keeps boundingBox='block' even when open=true)
+    const origGetBlock = defaultMove.getBlock.bind(defaultMove);
+    defaultMove.getBlock = (pos, dx, dy, dz) => {
+      const b = origGetBlock(pos, dx, dy, dz);
+      if (b && b.name && ((b.name.endsWith('_door') && !b.name.endsWith('trapdoor')) || b.name.endsWith('_fence_gate'))) {
+        try {
+          const props = typeof b.getProperties === 'function' ? b.getProperties() : b.properties;
+          if (props?.open === true || props?.open === 'true') {
+            b.safe = !defaultMove.blocksToAvoid.has(b.type);
+            b.physical = false;
+            b.height = (pos ? pos.y : 0) + dy;
+          }
+        } catch {}
+      }
+      return b;
+    };
+
     this.movements = defaultMove;
     bot.pathfinder.setMovements(defaultMove);
   }

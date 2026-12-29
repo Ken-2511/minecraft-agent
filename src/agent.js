@@ -5,7 +5,7 @@ const { SANDBOX_API_DOCS } = require('./sandbox');
 
 const HISTORY_FILE = path.join(__dirname, '..', 'history.json');
 
-// 5 crisp core tools (shared identically by Main Cat & forked workers for KV-cache prefix reuse)
+// 7 crisp core tools (shared identically by Main Cat & forked workers for KV-cache prefix reuse)
 const TOOL_DEFINITIONS = [
   {
     type: 'function',
@@ -90,7 +90,47 @@ const TOOL_DEFINITIONS = [
       },
     },
   },
+  {
+    type: 'function',
+    function: {
+      name: 'sleep',
+      description: '主动进入休眠等待指定秒数（1~3300 秒，最大 55*60 秒）。你始终处于活动或休眠状态：如果你回复纯文本且不调用任何工具，5 秒后系统会自动再次唤醒你继续行动；因此当你完成任务、等待熔炉/作物/分身、或暂时无事可做等待主人时，请主动调用 sleep(seconds, reason) 休眠（闲置等待主人建议填 3300）。休眠期间一旦主人发消息、分身汇报或收到 !stop，会立刻中断休眠并唤醒你。',
+      parameters: {
+        type: 'object',
+        properties: {
+          seconds: { type: 'number', description: '休眠秒数（1 ~ 3300，最大 55*60 秒）' },
+          reason: { type: 'string', description: '可选：简短说明休眠原因（如 等待主人新指令 / 等待熔炉烧铁）' },
+        },
+        required: ['seconds'],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'github_issue',
+      description: '向开发者提报或查看框架/Harness 的 GitHub Issues 工单（唯一问题追踪系统）。严格限制：仅用于上报 API/Mineflayer/沙箱/寻路/合成/放置 Bug 或严重能力缺口，绝不要把正常游戏生存困难（缺木头、天黑、被怪打等）报成 Issue！提单前务必先 action="list" 查看所有未关闭工单去重；若已有同类 Issue，请用 action="comment" 追加新复现证据，不要重复建单。提交时系统会自动脱敏并附带当前模型、坐标、背包与最近工具调用现场。',
+      parameters: {
+        type: 'object',
+        properties: {
+          action: { type: 'string', description: 'list(查看所有 open 工单去重) / create(新建工单) / comment(在已有工单下补充复现证据)' },
+          title: { type: 'string', description: 'create 时必填：简洁精准的问题标题（不要包含私人游戏 ID）' },
+          severity: { type: 'string', description: 'create 时可选：P0(严重丢物资/崩溃) / P1(功能异常/高频卡死) / P2(体验改进)，默认 P1' },
+          expected: { type: 'string', description: 'create 时必填：预期行为是什么' },
+          actual: { type: 'string', description: 'create 时必填：实际发生了什么异常（附关键参数与返回值）' },
+          suggestion: { type: 'string', description: 'create 时可选：你建议的修复方向' },
+          issueNumber: { type: 'number', description: 'comment 时必填：已有工单编号（如 3）' },
+          comment: { type: 'string', description: 'comment 时必填：追加的新复现细节或证据' },
+        },
+        required: ['action'],
+      },
+    },
+  },
 ];
+
+const MAX_SLEEP_SECONDS = 55 * 60;
+const WORKER_MAX_SLEEP_SECONDS = 120;
+const DEFAULT_AUTO_WAKE_MS = 5000;
 
 function parseJsonObject(raw) {
   if (!raw) return {};
@@ -122,8 +162,10 @@ class AgentBrain {
     ownerName,
     sandbox,
     swarm = null,
+    issueTracker = null,
     isWorker = false,
     persistHistory = true,
+    autoWakeMs = DEFAULT_AUTO_WAKE_MS,
   }) {
     this.apiKey = apiKey || '';
     this.model = model || 'meta/muse-ember-1.1';
@@ -134,8 +176,10 @@ class AgentBrain {
     this.ownerName = ownerName;
     this.sandbox = sandbox;
     this.swarm = swarm;
+    this.issueTracker = issueTracker;
     this.isWorker = Boolean(isWorker);
     this.persistHistory = Boolean(persistHistory) && !this.isWorker;
+    this.autoWakeMs = Math.max(50, Number(autoWakeMs) || DEFAULT_AUTO_WAKE_MS);
     this.history = [];
     this.sessionId = crypto.randomUUID();
     this.lastPromptTokens = 0;
@@ -146,6 +190,7 @@ class AgentBrain {
     this.pendingMessages = [];
     this.busy = false;
     this.shouldResumeOnSpawn = false;
+    this._sleepWake = null;
     if (this.persistHistory) this.loadHistory();
   }
 
@@ -153,8 +198,40 @@ class AgentBrain {
     this.pendingMessages = [];
   }
 
+  wakeSleep(reason = 'message') {
+    if (typeof this._sleepWake === 'function') {
+      const wake = this._sleepWake;
+      this._sleepWake = null;
+      wake(reason);
+    }
+  }
+
+  waitInterruptible(ms, controller, myTurn) {
+    if (controller?.cancelled || this.turnToken !== myTurn) {
+      return Promise.resolve({ wokeBy: 'stopped', sleptMs: 0 });
+    }
+    if (this.pendingMessages.length > 0) {
+      return Promise.resolve({ wokeBy: 'message', sleptMs: 0 });
+    }
+    const duration = Math.max(0, Number(ms) || 0);
+    const startedAt = Date.now();
+    return new Promise((resolve) => {
+      let settled = false;
+      const finish = (wokeBy) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        if (this._sleepWake === finish) this._sleepWake = null;
+        resolve({ wokeBy, sleptMs: Date.now() - startedAt });
+      };
+      const timer = setTimeout(() => finish('timer'), duration);
+      this._sleepWake = finish;
+    });
+  }
+
   enqueueMessage(msg) {
     if (this.pendingMessages.length < 10) this.pendingMessages.push(String(msg || '').trim());
+    this.wakeSleep('message');
   }
 
   markStopped() {
@@ -162,6 +239,7 @@ class AgentBrain {
     this.pendingMessages = [];
     this.busy = false;
     this.shouldResumeOnSpawn = false;
+    this.wakeSleep('stopped');
     this.saveHistory();
   }
 
@@ -345,7 +423,14 @@ class AgentBrain {
       ...this.history,
       {
         role: 'user',
-        content: '请把以上全部对话历史浓缩成一段极简中文前情摘要（300字以内）：保留关键事实、重要坐标、未完成约定、刚创建或优化过的技能名、以及主人偏好；省略寒暄和过程细节。只输出摘要正文，不要额外客套。',
+        content: [
+          '请把以上全部对话历史浓缩成一段结构化的精简中文交接摘要（450字以内），按以下 5 项分点列出，省略寒暄和过程细节，只输出摘要正文：',
+          '1) 已确认方案与授权：主人明确拍板的施工地点、建筑尺寸与当前目标；',
+          '2) 待确认备选：仍在讨论中、尚未获授权的备选方案（明确标注“未授权”，勿与已确认方案混淆）；',
+          '3) 最新实测坐标：箱子、工作台、建筑四角等最近刚核实过的有效坐标（剔除已拆除或失效的旧坐标）；',
+          '4) 物资与进度：已确认入箱/到手的物资（含分身交付记录）、已完成阶段与当前剩余缺口；',
+          '5) 主人偏好与刚新建/修改的技能名。',
+        ].join('\n'),
       },
     ];
 
@@ -423,6 +508,53 @@ class AgentBrain {
         if (a === 'dismiss' || a === 'stop') return this.swarm.dismiss(args.name || 'all');
         return { ok: false, error: `未知 swarm 操作: ${a}` };
       }
+      case 'sleep': {
+        const maxSec = this.isWorker ? WORKER_MAX_SLEEP_SECONDS : MAX_SLEEP_SECONDS;
+        const requestedSeconds = Math.max(1, Math.min(maxSec, Math.round(Number(args.seconds) || 60)));
+        const reason = String(args.reason || '').trim();
+        console.log(`[${this.botName} Sleep] ${requestedSeconds}s${reason ? ` (${reason})` : ''}`);
+        const w = await this.waitInterruptible(requestedSeconds * 1000, controller, meta.myTurn);
+        const st = typeof controller.getStatus === 'function' ? controller.getStatus() : null;
+        return {
+          ok: true,
+          wokeBy: w.wokeBy,
+          requestedSeconds,
+          sleptSeconds: Math.round(w.sleptMs / 1000),
+          ...(reason ? { reason } : {}),
+          ...(st ? { state: { pos: st.position, hp: st.health, food: st.food, surroundings: st.surroundings } } : {}),
+        };
+      }
+      case 'github_issue': {
+        if (!this.issueTracker) {
+          return { ok: false, error: 'GitHub Issue 追踪器未启用' };
+        }
+        const a = String(args.action || 'list').toLowerCase();
+        if (a === 'list') return this.issueTracker.listOpen(25);
+        if (a === 'create') {
+          return this.issueTracker.createIssue({
+            title: args.title,
+            severity: args.severity,
+            expected: args.expected,
+            actual: args.actual,
+            suggestion: args.suggestion,
+            model: this.model,
+            isWorker: this.isWorker,
+            controller,
+            history: this.history,
+          });
+        }
+        if (a === 'comment') {
+          return this.issueTracker.commentIssue({
+            issueNumber: args.issueNumber,
+            comment: args.comment,
+            model: this.model,
+            isWorker: this.isWorker,
+            controller,
+            history: this.history,
+          });
+        }
+        return { ok: false, error: `未知 github_issue 操作: ${a}（支持 list / create / comment）` };
+      }
       default:
         return { ok: false, error: `未知工具: ${name}` };
     }
@@ -430,6 +562,11 @@ class AgentBrain {
 
   async _runLoop(controller, myTurn, onReply, onDone = null) {
     const systemMsg = { role: 'system', content: this.buildSystemInstruction() };
+    const emitReply = (text) => {
+      const clean = String(text || '').trim();
+      if (!clean || /^\[?silent\]?$/i.test(clean)) return;
+      onReply(clean);
+    };
 
     // Unlimited steps until task completes naturally or stopped
     for (let step = 0; ; step++) {
@@ -441,7 +578,7 @@ class AgentBrain {
 
       if (toolCalls.length > 0) {
         const preReply = String(assistantMsg.content || '').trim();
-        if (preReply) onReply(preReply);
+        if (preReply) emitReply(preReply);
 
         const assistantToolMsg = { role: 'assistant', content: assistantMsg.content || '', tool_calls: toolCalls };
         const toolResults = [];
@@ -464,6 +601,7 @@ class AgentBrain {
           const result = await this.runTool(controller, fnName, fnArgs, onReply, {
             assistantToolMsg,
             currentCallId: call.id,
+            myTurn,
           });
           console.log(`[${this.botName} Result] ${fnName} ->`, JSON.stringify(result).slice(0, 240));
 
@@ -478,10 +616,10 @@ class AgentBrain {
         this.history.push(assistantToolMsg, ...toolResults);
         this.saveHistory();
 
+        if (controller.cancelled || this.turnToken !== myTurn) return;
+
         // Mid-task auto-compaction if an unlimited run crosses compactTokenThreshold
         if (
-          !controller.cancelled &&
-          this.turnToken === myTurn &&
           this.lastPromptTokens >= this.compactTokenThreshold &&
           this.history.length >= 6
         ) {
@@ -511,13 +649,36 @@ class AgentBrain {
       }
 
       const replyText = String(assistantMsg.content || '').trim();
-      const finalText = replyText || '好哒~';
+      const finalText = replyText || '[SILENT]';
       this.history.push({ role: 'assistant', content: finalText });
       this.saveHistory();
-      if (replyText) onReply(replyText);
+      if (replyText) emitReply(replyText);
 
-      // If a message arrived while the final reply was being generated, immediately handle it next step
-      if (this.pendingMessages.length > 0 && !controller.cancelled && this.turnToken === myTurn) {
+      // Auto-compact once exact prompt_tokens crosses threshold
+      if (this.lastPromptTokens >= this.compactTokenThreshold && this.history.length >= 6) {
+        await this.compactHistory().catch((e) => console.warn('[Auto-Compact Error]', e?.message || e));
+      }
+
+      // Forked workers finish and auto-dismiss when they stop calling tools
+      if (this.isWorker) {
+        if (this.pendingMessages.length > 0 && !controller.cancelled && this.turnToken === myTurn) {
+          const queued = this.pendingMessages.splice(0);
+          this.history.push({ role: 'user', content: `[新消息] ${queued.join(' | ')}` });
+          this.saveHistory();
+          continue;
+        }
+        if (onDone) onDone(finalText);
+        return;
+      }
+
+      // Main Cat is always either active or sleeping: if no tool was called, wake again after 5s (interruptible immediately by messages or !stop)
+      const waitRes = await this.waitInterruptible(this.autoWakeMs, controller, myTurn);
+      if (waitRes.wokeBy === 'stopped' || controller.cancelled || this.turnToken !== myTurn) {
+        if (onDone) onDone(finalText);
+        return;
+      }
+
+      if (this.pendingMessages.length > 0) {
         const queued = this.pendingMessages.splice(0);
         this.history.push({
           role: 'user',
@@ -527,12 +688,16 @@ class AgentBrain {
         continue;
       }
 
-      // Auto-compact once exact prompt_tokens crosses threshold
-      if (this.lastPromptTokens >= this.compactTokenThreshold && this.history.length >= 6) {
-        await this.compactHistory().catch((e) => console.warn('[Auto-Compact Error]', e?.message || e));
-      }
-      if (onDone) onDone(finalText);
-      return;
+      const st = typeof controller.getStatus === 'function' ? controller.getStatus() : null;
+      const stateTag = st
+        ? ` [坐标:${st.position?.x},${st.position?.y},${st.position?.z} HP:${st.health}/20 饱食:${st.food}/20${st.surroundings ? ` 周围:${st.surroundings}` : ''}]`
+        : '';
+      this.history.push({
+        role: 'user',
+        content: `[自动唤醒]${stateTag} 已过 ${Math.round(this.autoWakeMs / 1000)} 秒。若任务未完成请继续调用工具执行；若当前暂无待办请调用 sleep(seconds) 进入休眠（最大 ${MAX_SLEEP_SECONDS} 秒，无需公屏发言可输出 [SILENT]）。`,
+      });
+      this.saveHistory();
+      continue;
     }
   }
 
