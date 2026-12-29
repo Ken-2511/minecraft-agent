@@ -172,7 +172,9 @@ class SwarmManager {
     worker.task = cleanTask;
     worker.lastReport = '已接收任务，正在执行';
 
-    // Linux fork() semantics: deep-copy parent history + sessionId, and return role:'child' on this tool call
+    // Linux fork() semantics: deep-copy parent history + sessionId (keeps 99% KV-cache prefix hit),
+    // return role:'child' on this tool call, AND append an explicit trailing user identity-handoff
+    // so lighter models don't mistake themselves for Main Cat after seeing parent's swarm(fork) call.
     const forkedHistory = JSON.parse(JSON.stringify(parentHistory || []));
     if (assistantToolMsg && Array.isArray(assistantToolMsg.tool_calls) && assistantToolMsg.tool_calls.length > 0) {
       forkedHistory.push(JSON.parse(JSON.stringify(assistantToolMsg)));
@@ -182,16 +184,15 @@ class SwarmManager {
             role: 'tool',
             tool_call_id: c.id,
             content: JSON.stringify({
-              ok: true,
               role: 'child',
               self: worker.name,
+              youAreNotMainCat: true,
               pos: st.position,
               health: st.health,
               food: st.food,
               inventory: st.inventory,
               surroundings: st.surroundings,
               task: cleanTask,
-              note: '你是刚被主猫猫 fork 出来的分身小猫，请用自己的身体独立完成 task（缺工具可从箱子拿或自己砍树合成；不要调用 swarm 再分身；完成后用简短 1 句话总结结果即可）。',
             }),
           });
         } else {
@@ -202,12 +203,17 @@ class SwarmManager {
           });
         }
       }
-    } else {
-      forkedHistory.push({
-        role: 'user',
-        content: `[身份:${worker.name} 分身小猫 坐标:${st.position?.x},${st.position?.y},${st.position?.z} 背包:${JSON.stringify(st.inventory)}] 主猫猫派发任务: ${cleanTask}（不要调用 swarm 再分身；完成后用简短 1 句话汇报结果）`,
-      });
     }
+    forkedHistory.push({
+      role: 'user',
+      content: [
+        `[分身身份切换：你现在是分身小猫 ${worker.name}，不是主猫猫！]`,
+        `注意：上面那条 swarm(fork) 是主猫猫用来把你召唤出来的，你就是刚被召唤出来的子分身 ${worker.name}，绝对不是主猫！`,
+        `- 你的当前坐标：(${st.position?.x}, ${st.position?.y}, ${st.position?.z})，血量：${st.health}/20，背包：${JSON.stringify(st.inventory)}`,
+        `- 你现在必须亲自立刻执行的任务：${cleanTask}`,
+        '- 严禁调用 swarm(fork) 再分身，也不要误以为自己是主猫去干等“分身汇报”；缺工具可从箱子拿或自己砍树合成；如任务中途需要等待（如等小麦长大/等烧炼）可正常使用 sleep；任务全部完成后请调用 swarm(action="dismiss", message="1句话完工总结") 汇报并自动下线消失。',
+      ].join('\n'),
+    });
 
     // Launch worker brain asynchronously without blocking parent
     worker.brain.runForked({
@@ -222,6 +228,9 @@ class SwarmManager {
       },
       onComplete: (reportText) => {
         const summary = String(reportText || '任务已完成').trim();
+        if (summary && summary !== worker.lastReport) {
+          this.whisperOwner(worker, summary);
+        }
         worker.lastReport = summary.slice(0, 140);
         const finalStatus = worker.controller.getStatus();
         console.log(`[Swarm:${worker.name}] Completed -> ${summary} (auto-dismissing)`);
@@ -272,6 +281,9 @@ class SwarmManager {
       },
       (finalReply) => {
         const summary = String(finalReply || '任务已完成').trim();
+        if (summary && summary !== worker.lastReport) {
+          this.whisperOwner(worker, summary);
+        }
         worker.lastReport = summary.slice(0, 140);
         const finalStatus = worker.controller.getStatus();
         console.log(`[Swarm:${worker.name}] Completed -> ${summary} (auto-dismissing)`);

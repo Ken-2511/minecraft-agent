@@ -77,14 +77,14 @@ const TOOL_DEFINITIONS = [
     type: 'function',
     function: {
       name: 'swarm',
-      description: '猫猫分身（类似 Linux fork）：按需召唤分身小猫（MaoMao1~MaoMao10）继承当前全部记忆并行干活。action: fork(分身并派发任务)、tell(给运行中的分身发新指令或中途调整)、status(查看所有在线分身状态)、dismiss(遣散指定分身或 all)',
+      description: '猫猫分身（类似 Linux fork / exit）：主猫按需召唤分身小猫（MaoMao1~MaoMao10）继承当前全部记忆并行干活。action: fork(主猫召唤分身并派发任务)、tell(主猫给运行中的分身发中途指示)、status(主猫查看在线分身)、dismiss(主猫遣散指定分身或 all；分身小猫完成全部任务后调用 swarm(action="dismiss", message="1句话完工总结") 主动汇报并下线消失)',
       parameters: {
         type: 'object',
         properties: {
           action: { type: 'string', description: 'fork / tell / status / dismiss' },
-          name: { type: 'string', description: '可选：分身名（如 MaoMao1，或 dismiss 时传 all）；fork 留空自动分配空闲编号' },
+          name: { type: 'string', description: '可选：分身名（如 MaoMao1，或主猫 dismiss 时传 all）；fork 留空自动分配空闲编号' },
           task: { type: 'string', description: 'fork 时必填：清晰的任务与区域/分工说明' },
-          message: { type: 'string', description: 'tell 时必填：给分身的中途指示或新任务' },
+          message: { type: 'string', description: 'tell 时为中途指示；分身完工自退 dismiss 时为 1 句话总结汇报' },
         },
         required: ['action'],
       },
@@ -129,7 +129,6 @@ const TOOL_DEFINITIONS = [
 ];
 
 const MAX_SLEEP_SECONDS = 55 * 60;
-const WORKER_MAX_SLEEP_SECONDS = 120;
 const DEFAULT_AUTO_WAKE_MS = 5000;
 
 function parseJsonObject(raw) {
@@ -489,10 +488,21 @@ class AgentBrain {
         return { ok: false, error: `未知小本本操作: ${a}` };
       }
       case 'swarm': {
-        if (this.isWorker || !this.swarm) {
-          return { ok: false, error: '分身小猫不能再次调用 swarm 召唤分身，请专注完成自己的任务' };
-        }
         const a = String(args.action || '').toLowerCase();
+        if (this.isWorker) {
+          if (a === 'dismiss' || a === 'done' || a === 'exit') {
+            const summary = String(args.message || args.task || '任务已完成').trim();
+            this._workerExitSummary = summary;
+            return { ok: true, exited: true, summary };
+          }
+          return {
+            ok: false,
+            error: '分身小猫不能再次调用 swarm 召唤分身；任务全部完成后请调用 swarm(action="dismiss", message="1句话完工总结") 汇报并下线。',
+          };
+        }
+        if (!this.swarm) {
+          return { ok: false, error: '分身管理器未启用' };
+        }
         if (a === 'fork' || a === 'spawn') {
           return this.swarm.forkWorker({
             name: args.name,
@@ -509,8 +519,7 @@ class AgentBrain {
         return { ok: false, error: `未知 swarm 操作: ${a}` };
       }
       case 'sleep': {
-        const maxSec = this.isWorker ? WORKER_MAX_SLEEP_SECONDS : MAX_SLEEP_SECONDS;
-        const requestedSeconds = Math.max(1, Math.min(maxSec, Math.round(Number(args.seconds) || 60)));
+        const requestedSeconds = Math.max(1, Math.min(MAX_SLEEP_SECONDS, Math.round(Number(args.seconds) || 60)));
         const reason = String(args.reason || '').trim();
         console.log(`[${this.botName} Sleep] ${requestedSeconds}s${reason ? ` (${reason})` : ''}`);
         const w = await this.waitInterruptible(requestedSeconds * 1000, controller, meta.myTurn);
@@ -562,6 +571,7 @@ class AgentBrain {
 
   async _runLoop(controller, myTurn, onReply, onDone = null) {
     const systemMsg = { role: 'system', content: this.buildSystemInstruction() };
+    this._workerExitSummary = null;
     const emitReply = (text) => {
       const clean = String(text || '').trim();
       if (!clean || /^\[?silent\]?$/i.test(clean)) return;
@@ -616,6 +626,14 @@ class AgentBrain {
         this.history.push(assistantToolMsg, ...toolResults);
         this.saveHistory();
 
+        // Explicit exit() for forked workers via swarm(action="dismiss", message="...")
+        if (this.isWorker && this._workerExitSummary !== null) {
+          const summary = this._workerExitSummary;
+          this._workerExitSummary = null;
+          if (onDone) onDone(summary);
+          return;
+        }
+
         if (controller.cancelled || this.turnToken !== myTurn) return;
 
         // Mid-task auto-compaction if an unlimited run crosses compactTokenThreshold
@@ -659,22 +677,10 @@ class AgentBrain {
         await this.compactHistory().catch((e) => console.warn('[Auto-Compact Error]', e?.message || e));
       }
 
-      // Forked workers finish and auto-dismiss when they stop calling tools
-      if (this.isWorker) {
-        if (this.pendingMessages.length > 0 && !controller.cancelled && this.turnToken === myTurn) {
-          const queued = this.pendingMessages.splice(0);
-          this.history.push({ role: 'user', content: `[新消息] ${queued.join(' | ')}` });
-          this.saveHistory();
-          continue;
-        }
-        if (onDone) onDone(finalText);
-        return;
-      }
-
-      // Main Cat is always either active or sleeping: if no tool was called, wake again after 5s (interruptible immediately by messages or !stop)
+      // Unified 5s heartbeat for BOTH Main Cat & Forked Workers: never dies prematurely on text-only replies
       const waitRes = await this.waitInterruptible(this.autoWakeMs, controller, myTurn);
       if (waitRes.wokeBy === 'stopped' || controller.cancelled || this.turnToken !== myTurn) {
-        if (onDone) onDone(finalText);
+        if (!this.isWorker && onDone) onDone(finalText);
         return;
       }
 
@@ -692,9 +698,13 @@ class AgentBrain {
       const stateTag = st
         ? ` [坐标:${st.position?.x},${st.position?.y},${st.position?.z} HP:${st.health}/20 饱食:${st.food}/20${st.surroundings ? ` 周围:${st.surroundings}` : ''}]`
         : '';
+      const wakeSec = Math.round(this.autoWakeMs / 1000);
+      const wakePrompt = this.isWorker
+        ? `[自动唤醒]${stateTag} 已过 ${wakeSec} 秒。若任务未完成请继续调用工具执行；若需要等待请调用 sleep(seconds)；若任务已全部完成请调用 swarm(action="dismiss", message="1句话总结") 汇报并下线（无需发言可输出 [SILENT]）。`
+        : `[自动唤醒]${stateTag} 已过 ${wakeSec} 秒。若任务未完成请继续调用工具执行；若当前暂无待办请调用 sleep(seconds) 进入休眠（最大 ${MAX_SLEEP_SECONDS} 秒，无需公屏发言可输出 [SILENT]）。`;
       this.history.push({
         role: 'user',
-        content: `[自动唤醒]${stateTag} 已过 ${Math.round(this.autoWakeMs / 1000)} 秒。若任务未完成请继续调用工具执行；若当前暂无待办请调用 sleep(seconds) 进入休眠（最大 ${MAX_SLEEP_SECONDS} 秒，无需公屏发言可输出 [SILENT]）。`,
+        content: wakePrompt,
       });
       this.saveHistory();
       continue;
