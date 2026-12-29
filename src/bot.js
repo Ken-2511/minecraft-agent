@@ -6,6 +6,7 @@ const minecraftData = require('minecraft-data');
 const { BotController, chatSafe } = require('./controller');
 const { CodeSandbox } = require('./sandbox');
 const { AgentBrain } = require('./agent');
+const { SwarmManager } = require('./swarm');
 
 const CONFIG = {
   host: process.env.MC_HOST || '127.0.0.1',
@@ -32,6 +33,8 @@ const CONFIG = {
   openrouterBaseUrl: process.env.OPENROUTER_BASE_URL || 'https://openrouter.ai/api/v1',
   openrouterReasoningEffort: process.env.OPENROUTER_REASONING_EFFORT || '',
   compactTokens: Number(process.env.COMPACT_TOKENS) || 100000,
+  swarmPrefix: process.env.SWARM_PREFIX || 'MaoMao',
+  swarmMaxWorkers: Number(process.env.SWARM_MAX_WORKERS) || 10,
 };
 
 let freeChatMode = false;
@@ -62,6 +65,7 @@ function startBot() {
 
   let controller = null;
   let sandbox = null;
+  let swarm = null;
   let brain = null;
   let foodInterval = null;
 
@@ -69,6 +73,27 @@ function startBot() {
     const mcData = minecraftData(bot.version);
     controller = new BotController(bot, mcData, CONFIG.owner);
     sandbox = new CodeSandbox();
+    swarm = new SwarmManager({
+      host: CONFIG.host,
+      port: CONFIG.port,
+      version: CONFIG.version,
+      ownerName: CONFIG.owner,
+      prefix: CONFIG.swarmPrefix,
+      maxWorkers: CONFIG.swarmMaxWorkers,
+      sandbox,
+      createWorkerBrain: (workerName) => new AgentBrain({
+        apiKey: CONFIG.openrouterApiKey,
+        model: brain?.model || CONFIG.openrouterModel,
+        baseUrl: CONFIG.openrouterBaseUrl,
+        reasoningEffort: CONFIG.openrouterReasoningEffort,
+        compactTokens: CONFIG.compactTokens,
+        botName: workerName,
+        ownerName: CONFIG.owner,
+        sandbox,
+        isWorker: true,
+        persistHistory: false,
+      }),
+    });
     brain = new AgentBrain({
       apiKey: CONFIG.openrouterApiKey,
       model: CONFIG.openrouterModel,
@@ -78,7 +103,43 @@ function startBot() {
       botName: CONFIG.username,
       ownerName: CONFIG.owner,
       sandbox,
+      swarm,
+      isWorker: false,
+      persistHistory: true,
     });
+
+    // Active supervision: wake Main Cat on worker progress so Main Cat can spot mistakes & intervene via swarm(tell)
+    swarm.onWorkerProgress = (workerName, text) => {
+      if (!controller || !brain || !text) return;
+      const line = `[分身 ${workerName} 实时进展] ${text}（若进展正常无需打扰主人，直接回复 [SILENT]；若发现跑偏、重复干活或出错，立刻用 swarm(tell) 纠正或提醒主人）`;
+      if (brain.busy) {
+        brain.enqueueMessage(line);
+      } else {
+        brain.handleMessage(controller, line, recentPublicChat, (reply) => {
+          const clean = String(reply || '').trim();
+          if (!clean || /^\[?silent\]?$/i.test(clean)) return;
+          lastOwnerEngageAt = Date.now();
+          chatSafe(bot, clean);
+        });
+      }
+    };
+
+    // SIGCHLD-style callback: when a forked worker finishes, notify Main Cat (queued if busy, woken if idle)
+    swarm.onWorkerReport = (workerName, summary, workerStatus) => {
+      if (!controller || !brain) return;
+      const posStr = workerStatus?.position
+        ? `(${workerStatus.position.x},${workerStatus.position.y},${workerStatus.position.z})`
+        : '?';
+      const report = `[分身 ${workerName} 已完工并自动下线] ${summary} (最后位置:${posStr})`;
+      if (brain.busy) {
+        brain.enqueueMessage(report);
+      } else {
+        brain.handleMessage(controller, report, recentPublicChat, (reply) => {
+          lastOwnerEngageAt = Date.now();
+          chatSafe(bot, reply);
+        });
+      }
+    };
 
     console.log(`[Bot] Spawned at ${bot.entity.position.toString()} (v${bot.version}, skills=${sandbox.listSkills().length})`);
     if (brain.shouldResumeOnSpawn) {
@@ -136,13 +197,35 @@ function startBot() {
       const [arg1, arg2, arg3] = rest;
 
       if (cmd === 'help') {
-        chatSafe(bot, '指令: !come !follow !guard !stop !mine !craft !build !chest !smelt !torch !fish !hunt !lure !save !go !places !notes !skills !run !forget !give !inv !model !compact !chat !reset');
+        chatSafe(bot, '指令: !come !follow !guard !stop !mine !craft !build !chest !smelt !torch !fish !hunt !lure !save !go !places !notes !skills !run !forget !give !inv !swarm !model !compact !chat !reset');
         return;
       }
       if (cmd === 'stop') {
         const res = controller.stopAll();
         brain.markStopped();
-        chatSafe(bot, res.message);
+        const stoppedWorkers = swarm ? swarm.stopAllTasks() : 0;
+        chatSafe(bot, stoppedWorkers > 0 ? `${res.message}（同时已叫停 ${stoppedWorkers} 只分身）` : res.message);
+        return;
+      }
+      if (cmd === 'swarm') {
+        if (!swarm) return;
+        if (arg1 === 'dismiss' || arg1 === 'off') {
+          const res = swarm.dismiss(arg2 || 'all');
+          chatSafe(bot, res.ok ? `已遣散分身: ${(res.dismissed || []).join('、') || '无'}` : res.error);
+        } else if (arg1 === 'chat' || arg1 === 'msg' || arg1 === 'whisper') {
+          const next = arg2 ? ['on', 'true', '1', '开'].includes(arg2.toLowerCase()) : !swarm.chatToOwner;
+          swarm.setChatToOwner(next);
+          chatSafe(bot, next ? '已开启分身小猫私聊汇报（通过 /msg 发给你）~' : '已关闭分身小猫私聊汇报（静默干活，仅向主猫汇报）~');
+        } else {
+          const st = swarm.getStatus();
+          const chatHint = swarm.chatToOwner ? '私聊:开' : '私聊:关';
+          if (st.activeCount === 0) {
+            chatSafe(bot, `当前没有在线分身（可用池: ${st.pool}，${chatHint}；!swarm chat 可切换私聊）`);
+          } else {
+            const desc = st.workers.map((w) => `${w.name}(${w.busy ? '忙' : '闲'}:${w.lastReport.slice(0, 20)})`).join('；');
+            chatSafe(bot, `在线分身 ${st.activeCount}/${st.maxWorkers} (${chatHint}): ${desc}`);
+          }
+        }
         return;
       }
       if (cmd === 'come') {
@@ -364,9 +447,17 @@ function startBot() {
   bot.on('error', (err) => console.error('[Bot] Error:', err?.message || err));
   bot.on('end', (reason) => {
     if (foodInterval) clearInterval(foodInterval);
+    if (swarm) swarm.dismiss('all');
     console.log(`[Bot] Disconnected (${reason}). Reconnecting in 5s...`);
     setTimeout(startBot, 5000);
   });
+
+  const cleanupOnExit = () => {
+    try { swarm?.dismiss('all'); } catch {}
+    process.exit(0);
+  };
+  process.once('SIGINT', cleanupOnExit);
+  process.once('SIGTERM', cleanupOnExit);
 }
 
 startBot();

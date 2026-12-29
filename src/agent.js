@@ -5,7 +5,7 @@ const { SANDBOX_API_DOCS } = require('./sandbox');
 
 const HISTORY_FILE = path.join(__dirname, '..', 'history.json');
 
-// 4 crisp core tools (CodeAct-first architecture)
+// 5 crisp core tools (shared identically by Main Cat & forked workers for KV-cache prefix reuse)
 const TOOL_DEFINITIONS = [
   {
     type: 'function',
@@ -62,12 +62,29 @@ const TOOL_DEFINITIONS = [
     type: 'function',
     function: {
       name: 'memory_note',
-      description: '猫猫的持久化小本本（重启不丢）：记住主人的偏好、箱子分工、基地约定等长期信息。action: add(记一条)、delete(按序号或关键词删一条)、list(列出全部)',
+      description: '猫猫的持久化小本本（重启不丢）：只记录长期稳定信息（如箱子坐标分工、主人偏好、基地约定），不要把临时背包数量或单次进度塞进去。action: add(记一条)、delete(按序号或关键词删一条)、list(列出全部)',
       parameters: {
         type: 'object',
         properties: {
           action: { type: 'string', description: 'add / delete / list' },
           content: { type: 'string', description: 'add 时为笔记内容；delete 时为序号(如 1)或关键词' },
+        },
+        required: ['action'],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'swarm',
+      description: '猫猫分身（类似 Linux fork）：按需召唤分身小猫（MaoMao1~MaoMao10）继承当前全部记忆并行干活。action: fork(分身并派发任务)、tell(给运行中的分身发新指令或中途调整)、status(查看所有在线分身状态)、dismiss(遣散指定分身或 all)',
+      parameters: {
+        type: 'object',
+        properties: {
+          action: { type: 'string', description: 'fork / tell / status / dismiss' },
+          name: { type: 'string', description: '可选：分身名（如 MaoMao1，或 dismiss 时传 all）；fork 留空自动分配空闲编号' },
+          task: { type: 'string', description: 'fork 时必填：清晰的任务与区域/分工说明' },
+          message: { type: 'string', description: 'tell 时必填：给分身的中途指示或新任务' },
         },
         required: ['action'],
       },
@@ -95,7 +112,19 @@ function truncateToolContent(obj) {
 }
 
 class AgentBrain {
-  constructor({ apiKey, model, baseUrl, reasoningEffort, compactTokens, botName, ownerName, sandbox }) {
+  constructor({
+    apiKey,
+    model,
+    baseUrl,
+    reasoningEffort,
+    compactTokens,
+    botName,
+    ownerName,
+    sandbox,
+    swarm = null,
+    isWorker = false,
+    persistHistory = true,
+  }) {
     this.apiKey = apiKey || '';
     this.model = model || 'meta/muse-ember-1.1';
     this.baseUrl = String(baseUrl || 'https://openrouter.ai/api/v1').replace(/\/+$/, '');
@@ -104,6 +133,9 @@ class AgentBrain {
     this.botName = botName;
     this.ownerName = ownerName;
     this.sandbox = sandbox;
+    this.swarm = swarm;
+    this.isWorker = Boolean(isWorker);
+    this.persistHistory = Boolean(persistHistory) && !this.isWorker;
     this.history = [];
     this.sessionId = crypto.randomUUID();
     this.lastPromptTokens = 0;
@@ -114,11 +146,15 @@ class AgentBrain {
     this.pendingMessages = [];
     this.busy = false;
     this.shouldResumeOnSpawn = false;
-    this.loadHistory();
+    if (this.persistHistory) this.loadHistory();
   }
 
   clearPending() {
     this.pendingMessages = [];
+  }
+
+  enqueueMessage(msg) {
+    if (this.pendingMessages.length < 10) this.pendingMessages.push(String(msg || '').trim());
   }
 
   markStopped() {
@@ -130,6 +166,7 @@ class AgentBrain {
   }
 
   loadHistory() {
+    if (!this.persistHistory) return;
     try {
       if (!fs.existsSync(HISTORY_FILE)) return;
       const data = JSON.parse(fs.readFileSync(HISTORY_FILE, 'utf8'));
@@ -157,6 +194,7 @@ class AgentBrain {
   }
 
   saveHistory() {
+    if (!this.persistHistory) return;
     try {
       const payload = {
         sessionId: this.sessionId,
@@ -201,13 +239,14 @@ class AgentBrain {
 
   buildSystemInstruction() {
     return [
-      `你是 Minecraft 游戏里的 AI 生存搭子，游戏 ID 是 ${this.botName}，主人都叫你「猫猫」，你的专属主人是 ${this.ownerName}。`,
-      '性格：靠谱、聪明、可爱、带一点点猫猫的俏皮和护主感；回复简洁自然（1~2 句话、不超过 85 字，不要 Markdown 符号或换行）。',
+      `你是 Minecraft 游戏里的 AI 生存搭子「猫猫」，你的专属主人是 ${this.ownerName}。`,
+      '性格：靠谱、聪明、可爱、带一点点猫猫的俏皮和护主感；游戏内聊天尽量简短自然（不要 Markdown 符号或换行）。',
       '你能看到公屏里其他玩家和友方机器人的近期发言，可以了解局势并与主人聊起，但绝对不要主动跟其他机器人聊天或喊话（避免死循环），始终只面向主人说话。',
       '【沟通与协作】如果主人的指令不够清晰（如范围/材料/目标不明确）或缺少工具/材料需要主人帮忙，先简短问清楚再动手，不要盲目瞎猜；决定动手时，严禁只嘴上答应不调工具——请在发出工具调用的同一轮正文里，先用简短 1 句话告诉主人准备怎么做，任务中途（多步推进或较长代码内适当用 api.say）也简短报一下当前进展或遇到的情况，让主人随时心里有数。',
       '【任务时长原则】不建议一次性执行超过 1 分钟的代码！大工程请拆成小批次/阶段执行，每段控制在 1 分钟内跑完并向主人汇报进展；只有主人明确要求“一直守着/挂机/持续等待”时，才把 longRunning 设为 true。',
+      '【猫猫分身（fork）】单个小活自己顺手做最快；遇到大工程需要多人并行、主人同时派多个任务、或主人让你召唤分身帮忙时，可用 swarm(action="fork", task="...") 召唤分身小猫（MaoMao1~MaoMao10）。分身会继承当前全部上下文记忆并发干活，请明确划分各自区域或任务；分身干完活会自动汇报并下线消失（所以如需保留采集物资，提醒分身完工前先存箱子或交给你）。分身小猫本人不要再调用 swarm。',
       '【后台任务与记忆】如果当前正在跑后台任务（如守田）而主人只是闲聊、问进度或记笔记，直接回复或用 memory_note 即可，不要调用移动/动作工具以免打断后台任务；遇到长期约定（箱子分工、主人偏好等）主动用 memory_note 记进小本本。',
-      '【CodeAct 能力】简单移动/地标用 move；挖矿/盖房/插火把/打猎/引动物/种田/守田等全部在 skills/ 技能库中，优先直接 skill_library:run（传入 argsJson）或在 run_code 里 require(\'./技能名\') 组合调用；原子操作（合成/箱子/熔炉/丢物/吃/睡/打怪/护卫/钓鱼/单格挖放）用 run_code 调 api.*。所有方块/物品/生物参数必须传标准 Minecraft 英文 ID（如 oak_log、iron_ore、wheat_seeds、chicken，或英文数组），切勿传中文方块名，也不要写 import/export。技能代码最后直接 return 简洁 JSON 对象。',
+      '【CodeAct 能力】简单移动/地标用 move；挖矿/盖房/插火把/打猎/引动物/种田/守田等全部在 skills/ 技能库中，优先直接 skill_library:run（传入 argsJson）或在 run_code 里 require(\'./技能名\') 组合调用；原子操作（合成/箱子/熔炉/丢物/吃/睡/打怪/护卫/钓鱼/单格挖放）用 run_code 调 api.*。所有方块/物品/生物参数必须传标准 Minecraft 英文 ID（如 oak_log、iron_ore、wheat_seeds、chicken，或英文数组），切勿传中文方块名，也不要写 import/export。临时一次性的脚本不要填 saveAsName，只有真正通用可复用的技能才保存。技能代码最后直接 return 简洁 JSON 对象。',
       SANDBOX_API_DOCS,
     ].join('\n');
   }
@@ -277,7 +316,7 @@ class AgentBrain {
           this.sessionCost += cost;
           const hitPct = inTok > 0 ? Math.round((cachedTok / inTok) * 100) : 0;
           console.log(
-            `[LLM ${data.provider || '?'}] in=${inTok} (cached=${cachedTok}/${hitPct}%) out=${outTok}(r=${reasonTok}) cost=$${cost.toFixed(5)}`
+            `[LLM ${this.botName}@${data.provider || '?'}] in=${inTok} (cached=${cachedTok}/${hitPct}%) out=${outTok}(r=${reasonTok}) cost=$${cost.toFixed(5)}`
           );
         }
 
@@ -326,7 +365,7 @@ class AgentBrain {
     return { ok: true, beforeMessages, beforeTokens, summary };
   }
 
-  async runTool(controller, name, args = {}, chatFn = () => {}) {
+  async runTool(controller, name, args = {}, chatFn = () => {}, meta = {}) {
     switch (name) {
       case 'move': {
         const a = String(args.action || '').toLowerCase();
@@ -364,19 +403,167 @@ class AgentBrain {
         if (a === 'list') return controller.listNotes();
         return { ok: false, error: `未知小本本操作: ${a}` };
       }
+      case 'swarm': {
+        if (this.isWorker || !this.swarm) {
+          return { ok: false, error: '分身小猫不能再次调用 swarm 召唤分身，请专注完成自己的任务' };
+        }
+        const a = String(args.action || '').toLowerCase();
+        if (a === 'fork' || a === 'spawn') {
+          return this.swarm.forkWorker({
+            name: args.name,
+            task: args.task || args.message,
+            parentHistory: this.history,
+            parentSessionId: this.sessionId,
+            assistantToolMsg: meta.assistantToolMsg,
+            currentCallId: meta.currentCallId,
+          });
+        }
+        if (a === 'tell') return this.swarm.tellWorker(args.name, args.message || args.task);
+        if (a === 'status' || a === 'list') return this.swarm.getStatus();
+        if (a === 'dismiss' || a === 'stop') return this.swarm.dismiss(args.name || 'all');
+        return { ok: false, error: `未知 swarm 操作: ${a}` };
+      }
       default:
         return { ok: false, error: `未知工具: ${name}` };
     }
   }
 
-  async handleMessage(controller, userMessage, recentPublicChat, onReply) {
+  async _runLoop(controller, myTurn, onReply, onDone = null) {
+    const systemMsg = { role: 'system', content: this.buildSystemInstruction() };
+
+    // Unlimited steps until task completes naturally or stopped
+    for (let step = 0; ; step++) {
+      if ((controller.cancelled || this.turnToken !== myTurn) && step > 0) return;
+
+      const assistantMsg = await this.callOpenRouter([systemMsg, ...this.history]);
+      if (controller.cancelled || this.turnToken !== myTurn) return;
+      const toolCalls = Array.isArray(assistantMsg.tool_calls) ? assistantMsg.tool_calls : [];
+
+      if (toolCalls.length > 0) {
+        const preReply = String(assistantMsg.content || '').trim();
+        if (preReply) onReply(preReply);
+
+        const assistantToolMsg = { role: 'assistant', content: assistantMsg.content || '', tool_calls: toolCalls };
+        const toolResults = [];
+        for (const call of toolCalls) {
+          if (controller.cancelled || this.turnToken !== myTurn) {
+            toolResults.push({
+              role: 'tool',
+              tool_call_id: call.id,
+              content: JSON.stringify({ ok: false, error: '任务已取消' }),
+            });
+            continue;
+          }
+          const fnName = call.function?.name || '';
+          const fnArgs = parseJsonObject(call.function?.arguments);
+          const logArgs = fnName === 'run_code'
+            ? `{saveAsName:${JSON.stringify(fnArgs.saveAsName || '')}, codeLen:${(fnArgs.code || '').length}}`
+            : JSON.stringify(fnArgs);
+          console.log(`[${this.botName} Tool] ${fnName}(${logArgs})`);
+
+          const result = await this.runTool(controller, fnName, fnArgs, onReply, {
+            assistantToolMsg,
+            currentCallId: call.id,
+          });
+          console.log(`[${this.botName} Result] ${fnName} ->`, JSON.stringify(result).slice(0, 240));
+
+          toolResults.push({
+            role: 'tool',
+            tool_call_id: call.id,
+            content: truncateToolContent(result),
+          });
+        }
+
+        // Atomically append assistant tool_calls + all matching tool results
+        this.history.push(assistantToolMsg, ...toolResults);
+        this.saveHistory();
+
+        // Mid-task auto-compaction if an unlimited run crosses compactTokenThreshold
+        if (
+          !controller.cancelled &&
+          this.turnToken === myTurn &&
+          this.lastPromptTokens >= this.compactTokenThreshold &&
+          this.history.length >= 6
+        ) {
+          const c = await this.compactHistory().catch((e) => {
+            console.warn('[Auto-Compact Error]', e?.message || e);
+            return null;
+          });
+          if (c?.ok && !c.skipped) {
+            this.history.push({
+              role: 'user',
+              content: '上下文已自动压缩为前情摘要，请根据摘要继续完成刚才未做完的任务（不要重复已完成的部分）。',
+            });
+            this.saveHistory();
+          }
+        }
+
+        // Drain any mid-task messages cleanly (strictly append-only, keeps KV cache intact)
+        if (this.pendingMessages.length > 0 && !controller.cancelled && this.turnToken === myTurn) {
+          const queued = this.pendingMessages.splice(0);
+          this.history.push({
+            role: 'user',
+            content: `[中途新消息] ${queued.join(' | ')}`,
+          });
+          this.saveHistory();
+        }
+        continue;
+      }
+
+      const replyText = String(assistantMsg.content || '').trim();
+      const finalText = replyText || '好哒~';
+      this.history.push({ role: 'assistant', content: finalText });
+      this.saveHistory();
+      if (replyText) onReply(replyText);
+
+      // If a message arrived while the final reply was being generated, immediately handle it next step
+      if (this.pendingMessages.length > 0 && !controller.cancelled && this.turnToken === myTurn) {
+        const queued = this.pendingMessages.splice(0);
+        this.history.push({
+          role: 'user',
+          content: `[新消息] ${queued.join(' | ')}`,
+        });
+        this.saveHistory();
+        continue;
+      }
+
+      // Auto-compact once exact prompt_tokens crosses threshold
+      if (this.lastPromptTokens >= this.compactTokenThreshold && this.history.length >= 6) {
+        await this.compactHistory().catch((e) => console.warn('[Auto-Compact Error]', e?.message || e));
+      }
+      if (onDone) onDone(finalText);
+      return;
+    }
+  }
+
+  async runForked({ controller, forkedHistory, forkedSessionId, onProgress = () => {}, onComplete = () => {} }) {
+    if (!this.apiKey) {
+      onComplete('未配置 OPENROUTER_API_KEY');
+      return;
+    }
+    this.history = forkedHistory;
+    if (forkedSessionId) this.sessionId = forkedSessionId;
+    this.busy = true;
+    const myTurn = ++this.turnToken;
+    controller.cancelled = false;
+    try {
+      await this._runLoop(controller, myTurn, onProgress, onComplete);
+    } catch (err) {
+      console.error(`[${this.botName} Fork Error]`, err?.message || err);
+      onComplete(`分身执行出错: ${err?.message || err}`);
+    } finally {
+      if (this.turnToken === myTurn) this.busy = false;
+    }
+  }
+
+  async handleMessage(controller, userMessage, recentPublicChat, onReply, onDone = null) {
     if (!this.apiKey) {
       onReply('还没配置 OPENROUTER_API_KEY 呢，暂时只能用 !help 快捷指令哦~');
       return;
     }
     if (this.busy) {
-      if (this.pendingMessages.length < 10) this.pendingMessages.push(userMessage);
-      onReply('收到啦主人，我做完手头这一小步就立刻看你说的~（急停发 !stop）');
+      this.enqueueMessage(`${this.ownerName}说: ${userMessage}`);
+      console.log(`[${this.botName} Queued] ${userMessage}`);
       return;
     }
 
@@ -395,124 +582,23 @@ class AgentBrain {
       const envHint = status.surroundings ? ` 周围:${status.surroundings}` : '';
       const hostilesHint = status.nearbyHostiles?.length ? ` 怪物:${status.nearbyHostiles.slice(0, 3).map((m) => `${m.name}(${m.distance}m)`).join(',')}` : '';
       const notesHint = status.notes?.length ? ` 小本本:${status.notes.slice(-8).join('|')}` : '';
+      const swarmStatus = (!this.isWorker && this.swarm) ? this.swarm.getStatus() : null;
+      const swarmHint = swarmStatus?.activeCount
+        ? ` 在线分身:[${swarmStatus.workers.map((w) => `${w.name}:${w.busy ? '忙' : '闲'}`).join(',')}]`
+        : '';
 
-      const contextualInput = `[状态 HP:${status.health}/20 饱食:${status.food}/20 坐标:${status.position?.x},${status.position?.y},${status.position?.z} 模式:${status.mode}${bgHint}${envHint}${hostilesHint}${placesHint}${learnedHint}${notesHint} 背包:${JSON.stringify(status.inventory)}]${chatSnippet} ${this.ownerName}说: ${userMessage}`;
+      const contextualInput = `[ID:${this.botName} HP:${status.health}/20 饱食:${status.food}/20 坐标:${status.position?.x},${status.position?.y},${status.position?.z} 模式:${status.mode}${bgHint}${swarmHint}${envHint}${hostilesHint}${placesHint}${learnedHint}${notesHint} 背包:${JSON.stringify(status.inventory)}]${chatSnippet} ${this.ownerName}说: ${userMessage}`;
 
       // Strict append-only history: never slice or mutate earlier messages so KV prefix cache stays warm
       this.history.push({ role: 'user', content: contextualInput });
 
-      const systemMsg = { role: 'system', content: this.buildSystemInstruction() };
-
-      // Unlimited steps until task completes naturally or user sends !stop
-      for (let step = 0; ; step++) {
-        if ((controller.cancelled || this.turnToken !== myTurn) && step > 0) return;
-
-        const assistantMsg = await this.callOpenRouter([systemMsg, ...this.history]);
-        if (controller.cancelled || this.turnToken !== myTurn) return;
-        const toolCalls = Array.isArray(assistantMsg.tool_calls) ? assistantMsg.tool_calls : [];
-
-        if (toolCalls.length > 0) {
-          const preReply = String(assistantMsg.content || '').trim();
-          if (preReply) onReply(preReply);
-
-          const toolResults = [];
-          for (const call of toolCalls) {
-            if (controller.cancelled || this.turnToken !== myTurn) {
-              toolResults.push({
-                role: 'tool',
-                tool_call_id: call.id,
-                content: JSON.stringify({ ok: false, error: '任务已取消' }),
-              });
-              continue;
-            }
-            const fnName = call.function?.name || '';
-            const fnArgs = parseJsonObject(call.function?.arguments);
-            const logArgs = fnName === 'run_code'
-              ? `{saveAsName:${JSON.stringify(fnArgs.saveAsName || '')}, codeLen:${(fnArgs.code || '').length}}`
-              : JSON.stringify(fnArgs);
-            console.log(`[Agent Tool] ${fnName}(${logArgs})`);
-
-            const result = await this.runTool(controller, fnName, fnArgs, onReply);
-            console.log(`[Tool Result] ${fnName} ->`, JSON.stringify(result).slice(0, 240));
-
-            toolResults.push({
-              role: 'tool',
-              tool_call_id: call.id,
-              content: truncateToolContent(result),
-            });
-          }
-
-          // Atomically append assistant tool_calls + all matching tool results
-          this.history.push(
-            { role: 'assistant', content: assistantMsg.content || '', tool_calls: toolCalls },
-            ...toolResults
-          );
-          this.saveHistory();
-
-          // Mid-task auto-compaction if an unlimited run crosses compactTokenThreshold
-          if (
-            !controller.cancelled &&
-            this.turnToken === myTurn &&
-            this.lastPromptTokens >= this.compactTokenThreshold &&
-            this.history.length >= 6
-          ) {
-            const c = await this.compactHistory().catch((e) => {
-              console.warn('[Auto-Compact Error]', e?.message || e);
-              return null;
-            });
-            if (c?.ok && !c.skipped) {
-              this.history.push({
-                role: 'user',
-                content: '上下文已自动压缩为前情摘要，请根据摘要继续完成刚才未做完的任务（不要重复已完成的部分）。',
-              });
-              this.saveHistory();
-            }
-          }
-          // Drain any mid-task owner messages cleanly (strictly append-only, keeps KV cache intact)
-          if (this.pendingMessages.length > 0 && !controller.cancelled && this.turnToken === myTurn) {
-            const queued = this.pendingMessages.splice(0);
-            this.history.push({
-              role: 'user',
-              content: `[主人中途插话] ${this.ownerName}说: ${queued.join(' | ')}`,
-            });
-            this.saveHistory();
-          }
-          continue;
-        }
-
-        const replyText = String(assistantMsg.content || '').trim();
-        if (replyText) {
-          this.history.push({ role: 'assistant', content: replyText });
-          this.saveHistory();
-          onReply(replyText);
-        } else {
-          this.history.push({ role: 'assistant', content: '好哒~' });
-          this.saveHistory();
-        }
-
-        // If owner spoke while the final reply was being generated, immediately handle it next step
-        if (this.pendingMessages.length > 0 && !controller.cancelled && this.turnToken === myTurn) {
-          const queued = this.pendingMessages.splice(0);
-          this.history.push({
-            role: 'user',
-            content: `[主人新消息] ${this.ownerName}说: ${queued.join(' | ')}`,
-          });
-          this.saveHistory();
-          continue;
-        }
-
-        // Auto-compact once exact prompt_tokens crosses threshold (after replying so zero added reply latency)
-        if (this.lastPromptTokens >= this.compactTokenThreshold && this.history.length >= 6) {
-          await this.compactHistory().catch((e) => console.warn('[Auto-Compact Error]', e?.message || e));
-        }
-        return;
-      }
+      await this._runLoop(controller, myTurn, onReply, onDone);
     } catch (err) {
       // Roll back dangling unresponded user message if API failed on step 0
       if (this.history.length > 0 && this.history[this.history.length - 1].role === 'user') {
         this.history.pop();
       }
-      console.error('[Agent Error]', err?.message || err);
+      console.error(`[${this.botName} Error]`, err?.message || err);
       const status = err?.status;
       if (status === 401 || status === 403) {
         onReply('OpenRouter API Key 无效或没权限，主人检查一下 .env 吧！');
@@ -523,6 +609,7 @@ class AgentBrain {
       } else {
         onReply('哎呀我脑瓜刚刚卡了一下，再试一次或者用 !help 快捷指令吧！');
       }
+      if (onDone) onDone(`出错: ${err?.message || err}`);
     } finally {
       if (this.turnToken === myTurn) {
         this.busy = false;

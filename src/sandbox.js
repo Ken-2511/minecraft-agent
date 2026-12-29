@@ -27,10 +27,10 @@ const FORBIDDEN_PATTERNS = [
 
 const SANDBOX_API_DOCS = `
 调用 run_code(code, saveAsName?, description?, longRunning?, argsJson?) 时，code 是纯 JS 代码（禁止 process/fs/fetch/eval/import/export），所有方块/物品/生物参数请直接传标准 Minecraft 英文 ID（单个字符串如 'oak_log' 或数组如 ['oak_log','birch_log']），可直接使用 args、require('./技能名')（不要写 import）和以下原子 api（带 async 必须 await），最后直接 return 简洁 JSON 数据对象：
-- 状态/感知: api.getPos() | api.getOwnerPos() | api.getInventory() | api.heldItem() | api.getPlace(name) | api.blockAt(x,y,z) -> {name, boundingBox, metadata, properties, light}（成熟小麦: name==='wheat' && (Number(properties?.age)===7 || metadata===7)） | api.findBlocks(ids, maxDist=24, count=64)（上限128） | api.findEntities(maxDist=24) -> [{id,name,type,x,y,z,dist}] | api.isCancelled() | api.setStatus(text)
-- 移动/动作: await api.goto(x,y,z, range=1.5) | await api.gotoXZ(x,z) | await api.goToPlace(name) | await api.come() | await api.lookAt(x,y,z) | await api.jump() | await api.sneak(bool) | await api.swingArm() | await api.spin(turns=1) | await api.sleep(ms) | api.say(text)
-- 方块/交互: await api.equip(itemId) | await api.unequip() | await api.digAt(x,y,z)（自动处理抬头挖树与防弹回） | await api.collectDrops(radius=6) | await api.placeBlock(x,y,z, itemId='') | await api.useItemOnBlock(x,y,z, itemId)（开垦/播种/右键方块）
-- 协议/生存原子能力: await api.craft(itemId, count) | await api.give(itemIdOrAll, count) | await api.chest(act, itemIdOrAll, count) | await api.smelt(itemId, count, fuelId='') | await api.eat() | await api.sleepInBed() | await api.attack(mobId='') | await api.attackEntity(id) | api.setGuard(bool) | await api.fish(count=3) | api.Vec3
+- 状态/感知: api.getPos() | api.getMotionState() -> {pos, blockPos, onGround, inWater} | api.getOwnerPos() | api.getInventory() | api.heldItem() | api.getPlace(name) | api.blockAt(x,y,z) -> {name, boundingBox, metadata, properties, light}（成熟小麦: name==='wheat' && (Number(properties?.age)===7 || metadata===7)） | api.findBlocks(ids, maxDist=24, count=64)（上限128） | api.findEntities(maxDist=24) -> [{id,name,type,x,y,z,dist}] | api.isCancelled() | api.timeLeftMs() | api.setStatus(text)
+- 移动/动作: await api.goto(x,y,z, range=1.5, {timeoutMs}?) -> {ok, reason, start, end, distance}（支持目标格占用预检） | await api.gotoXZ(x,z, {timeoutMs}?) -> {ok, reason, start, end, distance} | await api.goToPlace(name) | await api.come() | await api.lookAt(x,y,z) | await api.jump() | await api.sneak(bool) | await api.swingArm() | await api.spin(turns=1) | await api.sleep(ms) | api.say(text)
+- 方块/交互: await api.equip(itemId) | await api.unequip() | await api.digAt(x,y,z) -> bool（自动抬头挖树与防弹回） | await api.collectDrops(radius=6) | await api.placeBlock(x,y,z, itemId='') -> {ok, reason, before, after}（显式指定 itemId 时绝不偷偷用其他方块替代！） | await api.useItemOnBlock(x,y,z, itemId)（开垦/播种/右键方块）
+- 协议/生存原子能力: await api.craft(itemId, count) -> {ok, produced, consumed}（合成后校验真实背包增量） | await api.give(itemIdOrAll, count) | await api.chest(act, itemIdOrAll, count) | await api.smelt(itemId, count, fuelId='') | await api.eat() | await api.sleepInBed() | await api.attack(mobId='') | await api.attackEntity(id) | api.setGuard(bool) | await api.fish(count=3) | api.Vec3
 - 复用技能: const fn = require('./find_nearest_water'); const w = await fn({ radius: 32 });（工具模块可用 module.exports = { ... } 导出）
 - 后台挂机: 守田/巡逻等持续任务传 longRunning: true（后台运行不阻塞聊天，零 API 费用，循环里用 await api.sleep(5000)、api.setStatus(...) 并检查 if (api.isCancelled()) return { stopped: true };）。
 `.trim();
@@ -272,10 +272,19 @@ class CodeSandbox {
     return safeRequire;
   }
 
-  createSafeApi(controller, chatFn, taskToken) {
+  createSafeApi(controller, chatFn, taskToken, execState = null) {
     const bot = controller.bot;
     const mcData = controller.mcData;
     const isCancelled = () => Boolean(controller.cancelled || controller.taskToken !== taskToken);
+    const recordOp = (entry) => {
+      if (!execState) return;
+      execState.recentOps.push(entry);
+      if (execState.recentOps.length > 12) execState.recentOps.shift();
+    };
+    const getFlooredPos = () => {
+      const p = bot.entity?.position;
+      return p ? { x: Math.floor(p.x), y: Math.floor(p.y), z: Math.floor(p.z) } : null;
+    };
     // Interruptible sleep (max 15s per call, wakes up within 500ms if cancelled)
     const sleep = async (ms) => {
       let left = Math.min(15000, Math.max(0, Number(ms) || 0));
@@ -296,9 +305,18 @@ class CodeSandbox {
 
     return Object.freeze({
       Vec3,
-      getPos: () => {
+      getPos: getFlooredPos,
+      getMotionState: () => {
         const p = bot.entity?.position;
-        return p ? { x: Math.floor(p.x), y: Math.floor(p.y), z: Math.floor(p.z) } : null;
+        if (!p) return null;
+        const bp = { x: Math.floor(p.x), y: Math.floor(p.y), z: Math.floor(p.z) };
+        const feetBlk = bot.blockAt(new Vec3(bp.x, bp.y, bp.z));
+        return {
+          pos: { x: Number(p.x.toFixed(2)), y: Number(p.y.toFixed(2)), z: Number(p.z.toFixed(2)) },
+          blockPos: bp,
+          onGround: Boolean(bot.entity.onGround),
+          inWater: Boolean(bot.entity.isInWater || feetBlk?.name === 'water'),
+        };
       },
       getOwnerPos: () => {
         const e = controller.getPlayerEntity(controller.ownerName);
@@ -318,20 +336,73 @@ class CodeSandbox {
       say: (text) => chatFn(text),
       sleep,
       isCancelled,
+      timeLeftMs: () => {
+        if (!execState || !execState.deadline) return Infinity;
+        return Math.max(0, execState.deadline - Date.now());
+      },
       setStatus: (text) => {
+        const clean = String(text || '').replace(/[\r\n]+/g, ' ').trim().slice(0, 120);
+        if (execState) execState.lastStatus = clean;
         if (controller.bgTask && controller.bgTask.token === taskToken) {
-          controller.bgTask.status = String(text || '').replace(/[\r\n]+/g, ' ').trim().slice(0, 120);
+          controller.bgTask.status = clean;
         }
       },
-      goto: async (x, y, z, range = 1.5) => {
-        if (isCancelled()) return false;
-        await controller.gotoGoal(new goals.GoalNear(Number(x), Number(y), Number(z), Number(range) || 1.5), 15000);
-        return true;
+      goto: async (x, y, z, range = 1.5, opts = {}) => {
+        const start = getFlooredPos();
+        const tx = Math.floor(Number(x));
+        const ty = Math.floor(Number(y));
+        const tz = Math.floor(Number(z));
+        const r = Number(range) || 1.5;
+        const timeoutMs = Math.max(2000, Math.min(30000, Number(opts?.timeoutMs) || 15000));
+        const distTo = (p) => (p ? Number(Math.hypot(p.x - tx, p.y - ty, p.z - tz).toFixed(1)) : null);
+
+        if (isCancelled()) return { ok: false, reason: 'cancelled', start, end: start, distance: distTo(start) };
+
+        // Precheck target standability when caller asks to stand tightly on a specific block (range <= 1.2)
+        if (r <= 1.2) {
+          const feetBlk = bot.blockAt(new Vec3(tx, ty, tz));
+          const headBlk = bot.blockAt(new Vec3(tx, ty + 1, tz));
+          const floorBlk = bot.blockAt(new Vec3(tx, ty - 1, tz));
+          if (feetBlk && feetBlk.boundingBox === 'block') {
+            return { ok: false, reason: 'target_occupied', block: feetBlk.name, start, end: start, distance: distTo(start) };
+          }
+          if (headBlk && headBlk.boundingBox === 'block') {
+            return { ok: false, reason: 'no_headroom', block: headBlk.name, start, end: start, distance: distTo(start) };
+          }
+          if (r <= 0.8 && floorBlk && floorBlk.boundingBox !== 'block' && floorBlk.name !== 'water') {
+            return { ok: false, reason: 'no_floor', below: floorBlk.name, start, end: start, distance: distTo(start) };
+          }
+        }
+
+        try {
+          await controller.gotoGoal(new goals.GoalNear(tx, ty, tz, r), timeoutMs);
+          const end = getFlooredPos();
+          return { ok: true, reason: 'reached', start, end, distance: distTo(end) };
+        } catch (e) {
+          const end = getFlooredPos();
+          const msg = String(e?.message || e);
+          const reason = isCancelled() ? 'cancelled' : msg.includes('超时') ? 'timeout' : msg.includes('路线') ? 'no_path' : msg;
+          return { ok: false, reason, start, end, distance: distTo(end) };
+        }
       },
-      gotoXZ: async (x, z) => {
-        if (isCancelled()) return false;
-        await controller.gotoGoal(new goals.GoalXZ(Math.round(Number(x)), Math.round(Number(z))), 15000);
-        return true;
+      gotoXZ: async (x, z, opts = {}) => {
+        const start = getFlooredPos();
+        const tx = Math.round(Number(x));
+        const tz = Math.round(Number(z));
+        const timeoutMs = Math.max(2000, Math.min(30000, Number(opts?.timeoutMs) || 15000));
+        const distXZ = (p) => (p ? Number(Math.hypot(p.x - tx, p.z - tz).toFixed(1)) : null);
+
+        if (isCancelled()) return { ok: false, reason: 'cancelled', start, end: start, distance: distXZ(start) };
+        try {
+          await controller.gotoGoal(new goals.GoalXZ(tx, tz), timeoutMs);
+          const end = getFlooredPos();
+          return { ok: true, reason: 'reached', start, end, distance: distXZ(end) };
+        } catch (e) {
+          const end = getFlooredPos();
+          const msg = String(e?.message || e);
+          const reason = isCancelled() ? 'cancelled' : msg.includes('超时') ? 'timeout' : msg.includes('路线') ? 'no_path' : msg;
+          return { ok: false, reason, start, end, distance: distXZ(end) };
+        }
       },
       goToPlace: (name) => this.runSubAction(controller, isCancelled, () => controller.goToPlace(name)),
       come: () => this.runSubAction(controller, isCancelled, () => controller.comeToPlayer(controller.ownerName)),
@@ -368,15 +439,19 @@ class CodeSandbox {
         const limit = Math.min(56, Number(maxDist) || 24);
         return Object.values(bot.entities)
           .filter((e) => e && e.position && e !== bot.entity && e.position.distanceTo(bp) <= limit)
-          .map((e) => ({
-            id: e.id,
-            name: e.name || e.username || 'unknown',
-            type: e.type,
-            x: Math.round(e.position.x),
-            y: Math.round(e.position.y),
-            z: Math.round(e.position.z),
-            dist: Number(e.position.distanceTo(bp).toFixed(1)),
-          }))
+          .map((e) => {
+            const dropped = (e.name === 'item' && typeof e.getDroppedItem === 'function') ? e.getDroppedItem() : null;
+            return {
+              id: e.id,
+              name: e.name || e.username || 'unknown',
+              type: e.type,
+              ...(dropped ? { item: dropped.name, count: dropped.count } : {}),
+              x: Math.round(e.position.x),
+              y: Math.round(e.position.y),
+              z: Math.round(e.position.z),
+              dist: Number(e.position.distanceTo(bp).toFixed(1)),
+            };
+          })
           .sort((a, b) => a.dist - b.dist)
           .slice(0, 32);
       },
@@ -393,14 +468,20 @@ class CodeSandbox {
       },
       digAt: async (x, y, z) => {
         if (isCancelled()) return false;
-        return await controller.digBlockAt(new Vec3(Math.floor(x), Math.floor(y), Math.floor(z)));
+        const tx = Math.floor(x), ty = Math.floor(y), tz = Math.floor(z);
+        const ok = await controller.digBlockAt(new Vec3(tx, ty, tz));
+        const after = bot.blockAt(new Vec3(tx, ty, tz))?.name || 'air';
+        recordOp({ op: 'dig', target: [tx, ty, tz], ok, after });
+        return ok;
       },
       collectDrops: async (radius = 6) => {
         await controller.collectNearbyDrops(Math.min(10, Number(radius) || 6));
       },
       placeBlock: async (x, y, z, materialQuery = '') => {
-        const res = await controller.placeSingleBlockAt(new Vec3(Math.floor(x), Math.floor(y), Math.floor(z)), materialQuery);
-        return res === true;
+        const tx = Math.floor(x), ty = Math.floor(y), tz = Math.floor(z);
+        const res = await controller.placeSingleBlockAt(new Vec3(tx, ty, tz), materialQuery);
+        recordOp({ op: 'place', target: [tx, ty, tz], ok: Boolean(res?.ok), after: res?.after, reason: res?.reason });
+        return res;
       },
       useItemOnBlock: async (x, y, z, itemQuery = '') => {
         const pos = new Vec3(Math.floor(x), Math.floor(y), Math.floor(z));
@@ -439,7 +520,11 @@ class CodeSandbox {
           }
         }
       },
-      craft: (q, c = 1) => this.runSubAction(controller, isCancelled, () => controller.craftItem(q, c)),
+      craft: async (q, c = 1) => {
+        const res = await this.runSubAction(controller, isCancelled, () => controller.craftItem(q, c));
+        recordOp({ op: 'craft', target: q, ok: Boolean(res?.ok), produced: res?.produced, reason: res?.reason });
+        return res;
+      },
       give: (q = 'all', c = 0, target = '') => this.runSubAction(controller, isCancelled, () => controller.giveItems(q, c, target || controller.ownerName)),
       chest: (a = 'list', q = 'all', c = 0) => this.runSubAction(controller, isCancelled, () => controller.useChest(a, q, c)),
       smelt: (q = '', c = 0, fuel = '') => this.runSubAction(controller, isCancelled, () => controller.smeltItems(q, c, fuel)),
@@ -479,7 +564,12 @@ class CodeSandbox {
     controller.mode = 'busy';
 
     const safeArgs = args && typeof args === 'object' ? Object.freeze({ ...args }) : Object.freeze({});
-    const safeApi = this.createSafeApi(controller, chatFn, taskToken);
+    const execState = {
+      deadline: longRunning ? 0 : Date.now() + 60000,
+      lastStatus: '',
+      recentOps: [],
+    };
+    const safeApi = this.createSafeApi(controller, chatFn, taskToken, execState);
     const safeRequire = this.createSafeRequire(safeApi);
     const mod = { exports: {} };
     const sandbox = vm.createContext({
@@ -495,7 +585,7 @@ class CodeSandbox {
     const formatResult = (res, savedName = '') => {
       const extra = savedName ? { savedSkill: savedName } : {};
       if (res && typeof res === 'object') {
-        if (res.ok === false) return { ok: false, error: res.error || JSON.stringify(res), ...extra };
+        if (res.ok === false) return { ...res, ok: false, ...extra };
         return { ok: true, result: res, ...extra };
       }
       if (res === undefined && mod.exports && Object.keys(mod.exports).length > 0) {
@@ -607,7 +697,16 @@ class CodeSandbox {
       }
       return formatResult(result, savedName);
     } catch (e) {
-      return { ok: false, timedOut, error: e?.message || String(e) };
+      const p = controller.bot.entity?.position;
+      const lastPos = p ? { x: Math.floor(p.x), y: Math.floor(p.y), z: Math.floor(p.z) } : null;
+      return {
+        ok: false,
+        timedOut,
+        error: e?.message || String(e),
+        lastPos,
+        ...(execState.lastStatus ? { lastStatus: execState.lastStatus } : {}),
+        ...(execState.recentOps.length ? { recentOps: execState.recentOps } : {}),
+      };
     } finally {
       clearTimeout(timer);
       if (timedOut) controller.cancelled = false;

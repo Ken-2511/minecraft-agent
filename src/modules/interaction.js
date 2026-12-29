@@ -156,10 +156,10 @@ module.exports = {
 
   findBuildingMaterial(preferredQuery = '') {
     const items = this.bot.inventory.items();
-    if (preferredQuery) {
+    if (preferredQuery && String(preferredQuery).trim()) {
+      // Strict match: when an explicit item ID is requested, NEVER silently fall back to planks/dirt
       const wanted = new Set(toIds(preferredQuery));
-      const match = items.find((i) => wanted.has(i.name));
-      if (match) return match;
+      return items.find((i) => wanted.has(i.name)) || null;
     }
     for (const name of BUILDABLE_PRIORITY) {
       const found = items.find((i) => i.name === name);
@@ -168,12 +168,17 @@ module.exports = {
     return null;
   },
 
-  async placeSingleBlockAt(targetPos, materialQuery) {
+  async placeSingleBlockAt(targetPos, materialQuery = '') {
     const existing = this.bot.blockAt(targetPos);
-    if (!existing || !REPLACEABLE.has(existing.name)) return false;
+    const beforeName = existing?.name || 'unknown';
+    if (!existing || !REPLACEABLE.has(existing.name)) {
+      return { ok: false, reason: 'occupied', before: beforeName, after: beforeName };
+    }
 
     const mat = this.findBuildingMaterial(materialQuery);
-    if (!mat) return 'NO_MATERIAL';
+    if (!mat) {
+      return { ok: false, reason: 'missing_item', item: materialQuery || 'building_block', before: beforeName, after: beforeName };
+    }
 
     const dirs = [
       new Vec3(0, -1, 0), new Vec3(1, 0, 0), new Vec3(-1, 0, 0),
@@ -189,7 +194,9 @@ module.exports = {
         break;
       }
     }
-    if (!refBlock) return false;
+    if (!refBlock) {
+      return { ok: false, reason: 'no_support', before: beforeName, after: beforeName };
+    }
 
     const dist = this.bot.entity.position.distanceTo(targetPos);
     if (dist > 4.2 || dist < 1.35) {
@@ -209,7 +216,7 @@ module.exports = {
       bp.y <= targetPos.y + 0.5 &&
       bp.y + 1.8 >= targetPos.y
     ) {
-      return false;
+      return { ok: false, reason: 'player_in_way', before: beforeName, after: beforeName };
     }
 
     try {
@@ -218,10 +225,23 @@ module.exports = {
         this.bot.placeBlock(refBlock, faceVec),
         new Promise((_, rej) => setTimeout(() => rej(new Error('放置超时')), 3500)),
       ]);
-      await sleep(120);
-      return true;
-    } catch {
-      return false;
+      await sleep(150);
+      const afterBlock = this.bot.blockAt(targetPos);
+      const afterName = afterBlock?.name || 'unknown';
+      const confirmed = afterBlock && !REPLACEABLE.has(afterBlock.name);
+      if (!confirmed) {
+        return { ok: false, reason: 'not_confirmed', item: mat.name, before: beforeName, after: afterName };
+      }
+      return { ok: true, placed: afterName, before: beforeName, after: afterName };
+    } catch (e) {
+      const afterBlock = this.bot.blockAt(targetPos);
+      return {
+        ok: false,
+        reason: String(e?.message || 'place_failed'),
+        item: mat.name,
+        before: beforeName,
+        after: afterBlock?.name || beforeName,
+      };
     }
   },
 
@@ -229,8 +249,14 @@ module.exports = {
     const qty = Math.max(1, Math.min(64, Number(count) || 1));
     const candidateNames = toIds(itemQuery).filter((n) => this.mcData.itemsByName[n]);
     if (candidateNames.length === 0) {
-      return { ok: false, error: `Unknown Minecraft item ID: ${itemQuery}` };
+      return { ok: false, reason: 'unknown_item', error: `Unknown Minecraft item ID: ${itemQuery}` };
     }
+
+    const snapshotInv = () => {
+      const m = {};
+      for (const it of this.bot.inventory.items()) m[it.name] = (m[it.name] || 0) + it.count;
+      return m;
+    };
 
     let tableBlock = this.bot.findBlock({
       matching: this.mcData.blocksByName.crafting_table?.id,
@@ -249,8 +275,8 @@ module.exports = {
       ];
       for (const off of offsets) {
         const p = bp.plus(off);
-        const ok = await this.placeSingleBlockAt(p, 'crafting_table');
-        if (ok === true) {
+        const res = await this.placeSingleBlockAt(p, 'crafting_table');
+        if (res?.ok) {
           await sleep(250);
           tableBlock = this.bot.blockAt(p);
           console.log(`[Craft] Auto-placed crafting_table at ${p}`);
@@ -279,13 +305,35 @@ module.exports = {
         if (useTable) {
           await this.gotoGoal(new goals.GoalNear(useTable.position.x, useTable.position.y, useTable.position.z, 3), 12000);
         }
+        const beforeInv = snapshotInv();
         await this.bot.craft(recipes[0], qty, useTable);
-        return { ok: true, item: name, count: qty };
+        await sleep(150);
+        const afterInv = snapshotInv();
+
+        const produced = {};
+        const consumed = {};
+        const allKeys = new Set([...Object.keys(beforeInv), ...Object.keys(afterInv)]);
+        for (const k of allKeys) {
+          const diff = (afterInv[k] || 0) - (beforeInv[k] || 0);
+          if (diff > 0) produced[k] = diff;
+          else if (diff < 0) consumed[k] = -diff;
+        }
+        if ((produced[name] || 0) <= 0) {
+          return {
+            ok: false,
+            reason: 'not_confirmed',
+            item: name,
+            produced,
+            consumed,
+            error: `合成 ${name} 未在背包中确认到成品`,
+          };
+        }
+        return { ok: true, item: name, produced, consumed };
       } catch (e) {
-        return { ok: false, error: `合成 ${name} 失败：${e.message}` };
+        return { ok: false, reason: 'craft_failed', error: `合成 ${name} 失败：${e.message}` };
       }
     }
 
-    return { ok: false, error: `材料不足或附近缺少工作台，无法合成“${itemQuery}”。` };
+    return { ok: false, reason: 'missing_materials_or_table', error: `材料不足或附近缺少工作台，无法合成“${itemQuery}”。` };
   },
 };

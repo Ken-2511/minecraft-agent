@@ -32,8 +32,8 @@ let placed = 0;
 const deadline = Date.now() + 52000;
 for (const p of plan) {
   if (api.isCancelled() || Date.now() > deadline) break;
-  const ok = await api.placeBlock(p.x, p.y, p.z, material);
-  if (ok) placed++;
+  const res = await api.placeBlock(p.x, p.y, p.z, material);
+  if (res?.ok) placed++;
 }
 
 if (placed === 0) return { ok: false, placed: 0, error: '背包缺少建筑材料或周围地形不适合放置' };

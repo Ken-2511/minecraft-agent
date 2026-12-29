@@ -101,7 +101,8 @@ try {
       const step = Math.min(5, horiz);
       const nx = Math.round(bp.x + (horiz > 0.1 ? (dx / horiz) * step : 0));
       const nz = Math.round(bp.z + (horiz > 0.1 ? (dz / horiz) * step : 0));
-      try { await api.goto(nx, dest.y, nz, 1.5); } catch { try { await api.gotoXZ(nx, nz); } catch {} }
+      const r = await api.goto(nx, dest.y, nz, 1.5);
+      if (!r?.ok) await api.gotoXZ(nx, nz);
       await api.sleep(600);
     }
 

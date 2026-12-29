@@ -11,7 +11,8 @@
 .
 ├── src/
 │   ├── bot.js               # 入口：连接服务器、公屏聊天监听、! 快捷指令
-│   ├── agent.js             # 大脑：OpenRouter API + 极简 4 工具（move / run_code / skill_library / memory_note）
+│   ├── agent.js             # 大脑：OpenRouter API + 5 个核心工具（move / run_code / skill_library / memory_note / swarm）
+│   ├── swarm.js             # 猫猫分身管理：Linux fork 语义召唤分身小猫并发干活
 │   ├── sandbox.js           # 权限隔离沙箱（Node vm）+ 安全 require('./...') + 后台长期任务
 │   ├── controller.js        # 总控：安全寻路（避荷叶）、状态感知、持久化小本本
 │   └── modules/             # 极薄底层原语（仅协议与物理封装）
@@ -20,6 +21,7 @@
 │       ├── storage.js       # 丢物品、箱子、熔炉、吃睡
 │       └── combat.js        # 装备武器、攻击、贴身护卫、钓鱼
 ├── skills/                  # 统一 JS 技能库（Agent 可读、可改、可互相 require）
+│   ├── map2d.js
 │   ├── mine_blocks.js
 │   ├── place_torches.js
 │   ├── build_shelter.js
@@ -35,7 +37,8 @@
 
 ## 核心特性
 
-- **极简 4 工具 + CodeAct**：大脑只需面对 4 个核心工具（`move`、`run_code`、`skill_library`、`memory_note`），大幅降低 Token 与模型选错工具的概率。
+- **极简 5 工具 + CodeAct**：大脑面对 5 个核心工具（`move`、`run_code`、`skill_library`、`memory_note`、`swarm`），大幅降低 Token 与模型选错工具的概率。
+- **Linux `fork()` 分身协作**：遇到并行大工程或多项任务时，主猫猫按需 `swarm(fork)` 召唤 `MaoMao1~MaoMao10` 分身小猫——分身继承主猫当前完整记忆与 `session_id`（首轮即复用热 KV 缓存），并发独立干活并在完工后自动汇报，主猫可随时 `tell` 中途调度或 `dismiss` 遣散。
 - **技能自由组合（`require('./...')`）**：技能统一采用带顶部注释的 `.js` 文件，返回纯 JSON 数据，支持技能间通过受限 `require('./技能名')` 复用（如 `farm_wheat_near_water.js` 直接复用 `find_nearest_water.js`）。
 - **轻量权限隔离沙箱**：Agent 生成的代码运行在受控 `vm` 上下文中，屏蔽 `fs` / `process` / `fetch` / `import` / `export`，`require` 严格锁死在 `skills/` 目录内。
 - **后台挂机不阻塞聊天**：`// @longRunning true` 技能在后台本地循环运行（零额外 API 费用），期间可随时聊天和询问进度，发 `!stop` 或派新任务随时打断。
@@ -70,6 +73,7 @@ node src/bot.js
 - `!skills` / `!run <技能名> [key=val]` / `!forget <技能名>`：管理与运行技能库
 - `!places` / `!save <地名>` / `!go <地名>`：地标记忆与导航
 - `!notes` / `!notes <内容>` / `!notes del <序号或关键词>`：持久化小本本
+- `!swarm [chat [on|off] | dismiss [名字|all]]`：查看在线分身、开关分身 `/msg` 私聊汇报或一键遣散
 - `!model [模型ID]`：查看或游戏内热切换模型
 - `!compact`：手动压缩当前对话历史为前情摘要
 - `!chat` / `!reset`：切换免唤醒对话模式 / 清空短期对话记忆
