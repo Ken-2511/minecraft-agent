@@ -27,9 +27,9 @@ const FORBIDDEN_PATTERNS = [
 
 const SANDBOX_API_DOCS = `
 调用 run_code(code, saveAsName?, description?, longRunning?, argsJson?) 时，code 是纯 JS 代码（禁止 process/fs/fetch/eval/import/export），所有方块/物品/生物参数请直接传标准 Minecraft 英文 ID（单个字符串如 'oak_log' 或数组如 ['oak_log','birch_log']），可直接使用 args、require('./技能名')（不要写 import）和以下原子 api（带 async 必须 await），最后直接 return 简洁 JSON 数据对象：
-- 状态/感知: api.getPos() | api.getMotionState() -> {pos, blockPos, onGround, inWater} | api.getOwnerPos() | api.getInventory() | api.heldItem() | api.getPlace(name) | api.blockAt(x,y,z) -> {name, boundingBox, metadata, properties, light}（成熟小麦: name==='wheat' && (Number(properties?.age)===7 || metadata===7)） | api.findBlocks(ids, maxDist=24, count=64)（上限128） | api.findEntities(maxDist=24) -> [{id,name,type,item?,count?,x,y,z,dist}] | api.isCancelled() | api.timeLeftMs() | api.setStatus(text)
+- 状态/感知: api.getPos() | api.getMotionState() -> {pos, blockPos, onGround, inWater} | api.getOwnerPos() | api.getInventory() | api.heldItem() | api.getPlace(name) | api.deletePlace(name) | api.blockAt(x,y,z) -> {name, boundingBox, metadata, properties, light}（成熟小麦: name==='wheat' && (Number(properties?.age)===7 || metadata===7)） | api.findBlocks(ids, maxDist=24, count=64)（上限128） | api.findEntities(maxDist=24) -> [{id,name,type,item?,count?,x,y,z,dist}] | api.isCancelled() | api.timeLeftMs() | api.setStatus(text)
 - 移动/动作: await api.goto(x,y,z, range=1.5, {timeoutMs}?) -> {ok, reason, start, end, distance}（支持目标格占用预检） | await api.gotoXZ(x,z, {timeoutMs}?) -> {ok, reason, start, end, distance} | await api.goToPlace(name) | await api.come() | await api.lookAt(x,y,z) | await api.jump() | await api.sneak(bool) | await api.swingArm() | await api.spin(turns=1) | await api.sleep(ms) | api.say(text)
-- 方块/交互: await api.equip(itemId) | await api.unequip() | await api.digAt(x,y,z) -> bool（自动抬头挖树与防弹回） | await api.collectDrops(radius=6) | await api.placeBlock(x,y,z, itemId='', {noMove}?) -> {ok, reason, before, after}（严格匹配 itemId 不乱替代；失败细分 missing_item/not_equipped/out_of_reach/no_support/player_in_way/occupied） | await api.useItemOnBlock(x,y,z, itemId)（开垦/播种/右键方块）
+- 方块/交互: await api.equip(itemId) | await api.unequip() | await api.digAt(x,y,z, {noMove}?) -> bool（伸手够得着直接原地挖，自动抬头挖树与防弹回） | await api.collectDrops(radius=6) | await api.placeBlock(x,y,z, itemId='', {noMove, text?, standing?}?) -> {ok, reason, before, after}（严格匹配 itemId 不乱替代；对着箱子等交互方块自动潜行防误开；放告示牌优先贴墙并可直接传 text 写字） | await api.setSignText(x,y,z, text, back=false) -> {ok, lines} | await api.useItemOnBlock(x,y,z, itemId)（开垦/播种/右键方块）
 - 协议/生存原子能力: await api.craft(itemId, runs=1) -> {ok, status, requestedRuns, completedRuns, produced, consumed, unexpected?}（runs=配方执行次数，如 craft('oak_planks',4) 执行4次产16块；内部安全逐次合成，成功/失败均带真实库存对账） | await api.give(itemIdOrAll, count) | await api.chest(act, itemIdOrAll, count, {at:{x,y,z}}?) -> {ok, at, ...} | await api.smelt(itemId, count, fuelId='') | await api.eat() | await api.sleepInBed() | await api.attack(mobId='') | await api.attackEntity(id) | api.setGuard(bool) | await api.fish(count=3) | api.Vec3
 - 复用技能: const fn = require('./find_nearest_water'); const w = await fn({ radius: 32 });（工具模块可用 module.exports = { ... } 导出）
 - 后台挂机: 守田/巡逻等持续任务传 longRunning: true（后台运行不阻塞聊天，零 API 费用，循环里用 await api.sleep(5000)、api.setStatus(...) 并检查 if (api.isCancelled()) return { stopped: true };）。
@@ -333,6 +333,7 @@ class CodeSandbox {
         const k = wps[name] ? name : Object.keys(wps).find((x) => x.includes(name) || name.includes(x));
         return k ? { name: k, ...wps[k] } : null;
       },
+      deletePlace: (name) => controller.deletePlace(name),
       say: (text) => chatFn(text),
       sleep,
       isCancelled,
@@ -477,10 +478,10 @@ class CodeSandbox {
         await bot.unequip('hand').catch(() => {});
         return true;
       },
-      digAt: async (x, y, z) => {
+      digAt: async (x, y, z, opts = {}) => {
         if (isCancelled()) return false;
         const tx = Math.floor(x), ty = Math.floor(y), tz = Math.floor(z);
-        const ok = await controller.digBlockAt(new Vec3(tx, ty, tz));
+        const ok = await controller.digBlockAt(new Vec3(tx, ty, tz), opts);
         const after = bot.blockAt(new Vec3(tx, ty, tz))?.name || 'air';
         recordOp({ op: 'dig', target: [tx, ty, tz], ok, after });
         return ok;
@@ -492,6 +493,12 @@ class CodeSandbox {
         const tx = Math.floor(x), ty = Math.floor(y), tz = Math.floor(z);
         const res = await controller.placeSingleBlockAt(new Vec3(tx, ty, tz), materialQuery, opts);
         recordOp({ op: 'place', target: [tx, ty, tz], ok: Boolean(res?.ok), after: res?.after, reason: res?.reason });
+        return res;
+      },
+      setSignText: async (x, y, z, text = '', back = false) => {
+        const tx = Math.floor(x), ty = Math.floor(y), tz = Math.floor(z);
+        const res = await controller.setSignText(new Vec3(tx, ty, tz), text, back);
+        recordOp({ op: 'setSignText', target: [tx, ty, tz], ok: Boolean(res?.ok), reason: res?.reason });
         return res;
       },
       useItemOnBlock: async (x, y, z, itemQuery = '') => {

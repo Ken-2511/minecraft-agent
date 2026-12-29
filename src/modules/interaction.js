@@ -15,6 +15,29 @@ const SOFT_OBSTRUCTIONS = new Set([
   'vine', 'short_grass', 'tall_grass', 'fern', 'large_fern', 'snow', 'lily_pad',
 ]);
 
+const INTERACTIVE_EXACT = new Set([
+  'chest', 'trapped_chest', 'ender_chest', 'barrel', 'furnace', 'blast_furnace', 'smoker',
+  'crafting_table', 'cartography_table', 'smithing_table', 'fletching_table', 'loom', 'stonecutter',
+  'grindstone', 'anvil', 'chipped_anvil', 'damaged_anvil', 'enchanting_table', 'brewing_stand',
+  'hopper', 'dispenser', 'dropper', 'crafter', 'lectern', 'jukebox', 'note_block', 'lever',
+  'beacon', 'bell', 'composter', 'repeater', 'comparator',
+]);
+
+function isInteractiveBlock(block) {
+  const n = block?.name || '';
+  if (!n) return false;
+  if (INTERACTIVE_EXACT.has(n)) return true;
+  return (
+    n.endsWith('_door') ||
+    n.endsWith('_trapdoor') ||
+    n.endsWith('_fence_gate') ||
+    n.endsWith('_button') ||
+    n.endsWith('_bed') ||
+    n.endsWith('_shulker_box') ||
+    n.endsWith('_sign')
+  );
+}
+
 const BUILDABLE_PRIORITY = [
   'oak_planks', 'spruce_planks', 'birch_planks', 'dark_oak_planks', 'cherry_planks', 'jungle_planks', 'acacia_planks',
   'cobblestone', 'cobbled_deepslate', 'stone_bricks', 'stone',
@@ -108,7 +131,7 @@ module.exports = {
     return isAirLike(after) || after.type !== block.type;
   },
 
-  async digBlockAt(pos) {
+  async digBlockAt(pos, opts = {}) {
     const target = new Vec3(Math.floor(pos.x), Math.floor(pos.y), Math.floor(pos.z));
     let b = this.bot.blockAt(target);
     if (!b || isAirLike(b)) return false;
@@ -118,17 +141,17 @@ module.exports = {
     const horizDist = Math.hypot(this.bot.entity.position.x - center.x, this.bot.entity.position.z - center.z);
     const eyeDist = this.getEyePos().distanceTo(center);
 
-    // For overhead blocks (like upper tree logs), walk right underneath to maximize vertical reach (up to ~6 blocks)
-    if (target.y >= botY + 2 && horizDist > 1.6) {
-      try {
-        await this.gotoGoal(new goals.GoalXZ(target.x, target.z), 10000);
-      } catch {
-        if (eyeDist > 4.3) {
+    // Only move if the block is actually out of reach (> 4.2 blocks from eye); never walk off a bridge when already in reach!
+    if (!opts?.noMove && eyeDist > 4.2) {
+      if (target.y >= botY + 2 && horizDist > 1.6) {
+        try {
+          await this.gotoGoal(new goals.GoalXZ(target.x, target.z), 10000);
+        } catch {
           await this.gotoGoal(new goals.GoalNear(target.x, botY, target.z, 2), 10000);
         }
+      } else {
+        await this.gotoGoal(new goals.GoalNear(target.x, target.y, target.z, 2.5), 10000);
       }
-    } else if (eyeDist > 4.3) {
-      await this.gotoGoal(new goals.GoalNear(target.x, target.y, target.z, 2.5), 10000);
     }
 
     b = this.bot.blockAt(target);
@@ -180,20 +203,23 @@ module.exports = {
       return { ok: false, reason: 'missing_item', item: materialQuery || 'building_block', before: beforeName, after: beforeName };
     }
 
-    const dirs = [
-      new Vec3(0, -1, 0), new Vec3(1, 0, 0), new Vec3(-1, 0, 0),
-      new Vec3(0, 0, 1), new Vec3(0, 0, -1), new Vec3(0, 1, 0),
-    ];
-    let refBlock = null;
-    let faceVec = null;
+    const isSignItem = mat.name.endsWith('_sign') && !mat.name.includes('hanging');
+    const wallDirs = [new Vec3(1, 0, 0), new Vec3(-1, 0, 0), new Vec3(0, 0, 1), new Vec3(0, 0, -1)];
+    const dirs = (isSignItem && !opts?.standing)
+      ? [...wallDirs, new Vec3(0, -1, 0), new Vec3(0, 1, 0)]
+      : [new Vec3(0, -1, 0), ...wallDirs, new Vec3(0, 1, 0)];
+
+    // Prefer non-interactive support blocks first so placing above a chest attaches to an adjacent wall instead of clicking the chest
+    const candidates = [];
     for (const d of dirs) {
       const nb = this.bot.blockAt(targetPos.plus(d));
       if (nb && !REPLACEABLE.has(nb.name) && nb.boundingBox === 'block') {
-        refBlock = nb;
-        faceVec = d.scaled(-1);
-        break;
+        candidates.push({ nb, faceVec: d.scaled(-1), interactive: isInteractiveBlock(nb) });
       }
     }
+    const chosen = candidates.find((c) => !c.interactive) || candidates[0] || null;
+    const refBlock = chosen?.nb || null;
+    const faceVec = chosen?.faceVec || null;
     if (!refBlock) {
       return { ok: false, reason: 'no_support', before: beforeName, after: beforeName };
     }
@@ -259,10 +285,19 @@ module.exports = {
         };
       }
 
-      await Promise.race([
-        this.bot.placeBlock(refBlock, faceVec),
-        new Promise((_, rej) => setTimeout(() => rej(new Error('放置超时')), 3500)),
-      ]);
+      const needSneak = isInteractiveBlock(refBlock);
+      if (needSneak) {
+        this.bot.setControlState('sneak', true);
+        await sleep(60);
+      }
+      try {
+        await Promise.race([
+          this.bot.placeBlock(refBlock, faceVec),
+          new Promise((_, rej) => setTimeout(() => rej(new Error('放置超时')), 3500)),
+        ]);
+      } finally {
+        if (needSneak) this.bot.setControlState('sneak', false);
+      }
       await sleep(150);
       const afterBlock = this.bot.blockAt(targetPos);
       const afterName = afterBlock?.name || 'unknown';
@@ -270,7 +305,17 @@ module.exports = {
       if (!confirmed) {
         return { ok: false, reason: 'not_confirmed', item: mat.name, before: beforeName, after: afterName };
       }
-      return { ok: true, placed: afterName, before: beforeName, after: afterName };
+      let signTextRes = null;
+      if (opts?.text !== undefined && afterName.includes('sign')) {
+        signTextRes = await this.setSignText(targetPos, opts.text, Boolean(opts.back));
+      }
+      return {
+        ok: true,
+        placed: afterName,
+        before: beforeName,
+        after: afterName,
+        ...(signTextRes ? { signText: signTextRes } : {}),
+      };
     } catch (e) {
       const afterBlock = this.bot.blockAt(targetPos);
       const msg = String(e?.message || 'place_failed');
@@ -286,6 +331,149 @@ module.exports = {
         before: beforeName,
         after: afterBlock?.name || beforeName,
       };
+    }
+  },
+
+  async setSignText(pos, text = '', back = false) {
+    const target = new Vec3(Math.floor(pos.x), Math.floor(pos.y), Math.floor(pos.z));
+    const b = this.bot.blockAt(target);
+    if (!b || !b.name?.includes('sign')) {
+      return { ok: false, reason: 'not_a_sign', found: b?.name || 'air', error: `(${target.x},${target.y},${target.z}) 不是告示牌（实际为 ${b?.name || 'air'}）` };
+    }
+    const center = target.offset(0.5, 0.5, 0.5);
+    if (this.getEyePos().distanceTo(center) > 4.4) {
+      try {
+        await this.gotoGoal(new goals.GoalNear(target.x, target.y, target.z, 3), 8000);
+      } catch {}
+    }
+    const rawLines = Array.isArray(text) ? text.map(String) : String(text ?? '').split(/\r?\n/);
+    const lines = rawLines.slice(0, 4).map((l) => l.slice(0, 45));
+    try {
+      this.bot.updateSign(b, lines.join('\n'), Boolean(back));
+      await sleep(150);
+      return { ok: true, sign: b.name, pos: { x: target.x, y: target.y, z: target.z }, lines, back: Boolean(back) };
+    } catch (e) {
+      return { ok: false, reason: 'update_sign_failed', error: String(e?.message || e) };
+    }
+  },
+
+  async safeCraftOnce(recipe, tableBlock) {
+    const bot = this.bot;
+    let win = null;
+    let openedTable = false;
+
+    const syncWinSafe = async (w, timeoutMs = 1500) => {
+      if (typeof bot._syncWindow !== 'function') {
+        await sleep(120);
+        return;
+      }
+      try {
+        await Promise.race([
+          bot._syncWindow(w),
+          new Promise((_, rej) => setTimeout(() => rej(new Error('sync_timeout')), timeoutMs)),
+        ]);
+      } catch {
+        await sleep(120);
+      }
+    };
+
+    try {
+      if (recipe.requiresTable) {
+        if (!tableBlock) throw new Error('Recipe requires crafting_table');
+        const openPromise = new Promise((resolve, reject) => {
+          const timer = setTimeout(() => {
+            bot.removeListener('windowOpen', onOpen);
+            reject(new Error('打开工作台超时'));
+          }, 5000);
+          const onOpen = (w) => {
+            clearTimeout(timer);
+            resolve(w);
+          };
+          bot.once('windowOpen', onOpen);
+        });
+        await bot.activateBlock(tableBlock);
+        win = await openPromise;
+        openedTable = true;
+        await sleep(80);
+      } else {
+        win = bot.inventory;
+      }
+
+      const w = recipe.requiresTable ? 3 : 2;
+      const gridEnd = recipe.requiresTable ? 9 : 4;
+      const invStart = win.inventoryStart;
+      const invEnd = win.inventoryEnd;
+
+      // Group target grid slots by ingredient (id + metadata) so we NEVER alternate cursor swaps
+      // (which triggers Paper/ViaProxy stale-stateId window_items clobbering of selectedItem).
+      const groups = new Map();
+      const addSlot = (ing, gridSlot) => {
+        if (!ing || ing.id === -1) return;
+        const key = `${ing.id}:${ing.metadata ?? 'any'}`;
+        if (!groups.has(key)) groups.set(key, { id: ing.id, metadata: ing.metadata, slots: [] });
+        groups.get(key).slots.push(gridSlot);
+      };
+
+      if (recipe.inShape) {
+        for (let y = 0; y < recipe.inShape.length; y++) {
+          const row = recipe.inShape[y];
+          for (let x = 0; x < row.length; x++) {
+            addSlot(row[x], 1 + x + w * y);
+          }
+        }
+      } else if (recipe.ingredients) {
+        let nextSlot = 1;
+        for (const ing of recipe.ingredients) {
+          if (nextSlot > gridEnd) break;
+          addSlot(ing, nextSlot++);
+        }
+      }
+
+      // Sync once before clicking so window slots & stateId are fresh
+      await syncWinSafe(win);
+
+      for (const grp of groups.values()) {
+        for (const destSlot of grp.slots) {
+          if (!win.selectedItem || win.selectedItem.type !== grp.id || (grp.metadata != null && win.selectedItem.metadata !== grp.metadata)) {
+            if (win.selectedItem) {
+              await bot.putSelectedItemRange(invStart, invEnd, win, null);
+              await syncWinSafe(win);
+            }
+            const src = win.findInventoryItem(grp.id, grp.metadata);
+            if (!src) throw new Error('missing ingredient');
+            await bot.clickWindow(src.slot, 0, 0);
+            await sleep(40);
+          }
+          await bot.clickWindow(destSlot, 1, 0);
+          await sleep(40);
+        }
+        // Put remaining stack cleanly back to inventory & sync before picking up next ingredient
+        if (win.selectedItem) {
+          await bot.putSelectedItemRange(invStart, invEnd, win, null);
+          await syncWinSafe(win);
+        }
+      }
+
+      // Force full server sync so slot 0 reflects the true server-computed recipe result
+      await syncWinSafe(win);
+      await sleep(60);
+
+      const resultSlot = win.slots[0];
+      if (!resultSlot || resultSlot.type !== recipe.result.id) {
+        throw new Error(`配方输出槽未生成目标物品 (slot0=${resultSlot?.name || 'empty'})`);
+      }
+
+      // Take crafted result from slot 0 into inventory
+      await bot.clickWindow(0, 0, 0);
+      await sleep(60);
+      if (win.selectedItem) {
+        await bot.putSelectedItemRange(invStart, invEnd, win, null);
+      }
+      await syncWinSafe(win);
+    } finally {
+      if (openedTable && win) {
+        try { await bot.closeWindow(win); } catch {}
+      }
     }
   },
 
@@ -391,7 +579,11 @@ module.exports = {
           }
 
           const stepBefore = snapshotInv();
-          await this.bot.craft(stepRecipes[0], 1, useTable);
+          if (typeof this.bot.clickWindow === 'function' && typeof this.bot.putSelectedItemRange === 'function') {
+            await this.safeCraftOnce(stepRecipes[0], useTable);
+          } else {
+            await this.bot.craft(stepRecipes[0], 1, useTable);
+          }
           await sleep(160);
           const stepAfter = snapshotInv();
           const stepDiff = diffInv(stepBefore, stepAfter);

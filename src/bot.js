@@ -415,16 +415,19 @@ function startBot() {
         return;
       }
       if (cmd === 'compact') {
+        const announceCompact = (res) => {
+          if (!res?.ok) chatSafe(bot, `压缩失败：${res?.error || '未知错误'}`);
+          else if (res.skipped) chatSafe(bot, res.message);
+          else chatSafe(bot, `上下文已压缩（${res.beforeMessages}条 / ~${res.beforeTokens}tok -> 摘要），记忆轻装上阵啦~`);
+        };
         if (brain.busy) {
-          chatSafe(bot, '我正忙着呢，等这步干完再压缩吧！');
+          chatSafe(bot, '收到！这就无缝压缩上下文~');
+          brain.requestCompact(announceCompact);
           return;
         }
         brain.busy = true;
         try {
-          const res = await brain.compactHistory();
-          if (!res.ok) chatSafe(bot, `压缩失败：${res.error}`);
-          else if (res.skipped) chatSafe(bot, res.message);
-          else chatSafe(bot, `上下文已压缩（${res.beforeMessages}条 / ~${res.beforeTokens}tok -> 摘要），记忆轻装上阵啦~`);
+          announceCompact(await brain.compactHistory());
         } finally {
           brain.busy = false;
         }

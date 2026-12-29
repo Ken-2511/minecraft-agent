@@ -11,11 +11,11 @@ const TOOL_DEFINITIONS = [
     type: 'function',
     function: {
       name: 'move',
-      description: '快捷移动与地标控制：come(跑到玩家身边)、follow(持续跟随)、stop(立即停止当前动作或后台任务)、go_place(前往已记地点)、save_place(记住地点坐标)、list_places(查看所有已记地点)',
+      description: '快捷移动与地标控制：come(跑到玩家身边)、follow(持续跟随)、stop(立即停止当前动作或后台任务)、go_place(前往已记地点)、save_place(记住地点坐标)、delete_place(删除已记地点)、list_places(查看所有已记地点)',
       parameters: {
         type: 'object',
         properties: {
-          action: { type: 'string', description: 'come / follow / stop / go_place / save_place / list_places' },
+          action: { type: 'string', description: 'come / follow / stop / go_place / save_place / delete_place / list_places' },
           target: { type: 'string', description: '玩家名或地点名（如 家、矿洞、鸡院子）' },
           distance: { type: 'number', description: 'follow 跟随距离（默认 3）' },
           useOwnerPos: { type: 'boolean', description: 'save_place 时是否记主人位置（默认 true）' },
@@ -190,7 +190,39 @@ class AgentBrain {
     this.busy = false;
     this.shouldResumeOnSpawn = false;
     this._sleepWake = null;
+    this.compactRequested = false;
+    this._compactCallbacks = [];
     if (this.persistHistory) this.loadHistory();
+  }
+
+  requestCompact(cb = null) {
+    this.compactRequested = true;
+    if (typeof cb === 'function') this._compactCallbacks.push(cb);
+    this.wakeSleep('compact');
+  }
+
+  async _maybeCompact(afterTool = false) {
+    const manual = this.compactRequested;
+    const auto = this.lastPromptTokens >= this.compactTokenThreshold && this.history.length >= 6;
+    if (!manual && !auto) return false;
+
+    this.compactRequested = false;
+    const cbs = this._compactCallbacks.splice(0);
+    const c = await this.compactHistory().catch((e) => {
+      console.warn('[Compact Error]', e?.message || e);
+      return { ok: false, error: e?.message || String(e) };
+    });
+    for (const cb of cbs) {
+      try { cb(c); } catch {}
+    }
+    if (afterTool && c?.ok && !c.skipped) {
+      this.history.push({
+        role: 'user',
+        content: '上下文已压缩为前情摘要，请根据摘要继续完成刚才未做完的任务（不要重复已完成的部分）。',
+      });
+      this.saveHistory();
+    }
+    return Boolean(c?.ok && !c.skipped);
   }
 
   clearPending() {
@@ -458,6 +490,7 @@ class AgentBrain {
         if (a === 'stop') return controller.stopAll();
         if (a === 'go_place') return controller.goToPlace(args.target);
         if (a === 'save_place') return controller.rememberPlace(args.target, args.useOwnerPos !== false);
+        if (a === 'delete_place' || a === 'remove_place') return controller.deletePlace(args.target);
         if (a === 'list_places') return controller.listPlaces();
         return { ok: false, error: `未知移动操作: ${a}` };
       }
@@ -636,23 +669,8 @@ class AgentBrain {
 
         if (controller.cancelled || this.turnToken !== myTurn) return;
 
-        // Mid-task auto-compaction if an unlimited run crosses compactTokenThreshold
-        if (
-          this.lastPromptTokens >= this.compactTokenThreshold &&
-          this.history.length >= 6
-        ) {
-          const c = await this.compactHistory().catch((e) => {
-            console.warn('[Auto-Compact Error]', e?.message || e);
-            return null;
-          });
-          if (c?.ok && !c.skipped) {
-            this.history.push({
-              role: 'user',
-              content: '上下文已自动压缩为前情摘要，请根据摘要继续完成刚才未做完的任务（不要重复已完成的部分）。',
-            });
-            this.saveHistory();
-          }
-        }
+        // Mid-task auto-compaction or manual !compact right at a clean tool-result boundary
+        await this._maybeCompact(true);
 
         // Drain any mid-task messages cleanly (strictly append-only, keeps KV cache intact)
         if (this.pendingMessages.length > 0 && !controller.cancelled && this.turnToken === myTurn) {
@@ -672,16 +690,17 @@ class AgentBrain {
       this.saveHistory();
       if (replyText) emitReply(replyText);
 
-      // Auto-compact once exact prompt_tokens crosses threshold
-      if (this.lastPromptTokens >= this.compactTokenThreshold && this.history.length >= 6) {
-        await this.compactHistory().catch((e) => console.warn('[Auto-Compact Error]', e?.message || e));
-      }
+      // Auto-compact or manual !compact once at a clean assistant-reply boundary
+      await this._maybeCompact(false);
 
       // Unified 5s heartbeat for BOTH Main Cat & Forked Workers: never dies prematurely on text-only replies
       const waitRes = await this.waitInterruptible(this.autoWakeMs, controller, myTurn);
       if (waitRes.wokeBy === 'stopped' || controller.cancelled || this.turnToken !== myTurn) {
         if (!this.isWorker && onDone) onDone(finalText);
         return;
+      }
+      if (waitRes.wokeBy === 'compact' || this.compactRequested) {
+        await this._maybeCompact(false);
       }
 
       if (this.pendingMessages.length > 0) {

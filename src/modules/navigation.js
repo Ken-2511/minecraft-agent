@@ -168,11 +168,20 @@ module.exports = {
 
   deletePlace(name) {
     const label = String(name || '').trim();
+    if (!label) return { ok: false, error: '请指定要删除的地标名称。' };
     const wps = this.loadWaypoints();
-    if (!wps[label]) return { ok: false, error: `没有找到名叫“${label}”的地点。` };
-    delete wps[label];
+    const matchedKey = wps[label] ? label : Object.keys(wps).find((k) => k === label || k.includes(label) || label.includes(k));
+    if (!matchedKey) {
+      return { ok: false, error: `没有找到名叫“${label}”的地点（当前已记：${Object.keys(wps).join('、') || '无'}）。`, places: wps };
+    }
+    delete wps[matchedKey];
     this.saveWaypoints(wps);
-    return { ok: true, message: `已忘掉地点“${label}”。` };
+    return {
+      ok: true,
+      deleted: matchedKey,
+      places: wps,
+      message: `已忘掉地点“${matchedKey}”（剩余：${Object.keys(wps).join('、') || '无'}）。`,
+    };
   },
 
   async goToPlace(name) {
