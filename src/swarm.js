@@ -215,11 +215,27 @@ class SwarmManager {
       ].join('\n'),
     });
 
-    // Launch worker brain asynchronously without blocking parent
+    const { onProgress, onComplete } = this.makeWorkerCallbacks(worker);
     worker.brain.runForked({
       controller: worker.controller,
       forkedHistory,
       forkedSessionId: parentSessionId,
+      onProgress,
+      onComplete,
+    });
+
+    return {
+      ok: true,
+      role: 'parent',
+      child: worker.name,
+      status: 'running',
+      pos: st.position,
+      inventory: st.inventory,
+    };
+  }
+
+  makeWorkerCallbacks(worker) {
+    return {
       onProgress: (text) => {
         worker.lastReport = String(text || '').slice(0, 140);
         console.log(`[Swarm:${worker.name}] ${worker.lastReport}`);
@@ -234,7 +250,6 @@ class SwarmManager {
         worker.lastReport = summary.slice(0, 140);
         const finalStatus = worker.controller.getStatus();
         console.log(`[Swarm:${worker.name}] Completed -> ${summary} (auto-dismissing)`);
-        // Brief delay so the final /msg whisper flushes cleanly before quitting
         setTimeout(() => {
           if (this.workers.get(worker.name) === worker && !worker.brain?.busy) {
             this.dismiss(worker.name);
@@ -242,15 +257,6 @@ class SwarmManager {
         }, 600);
         this.onWorkerReport(worker.name, summary, finalStatus);
       },
-    });
-
-    return {
-      ok: true,
-      role: 'parent',
-      child: worker.name,
-      status: 'running',
-      pos: st.position,
-      inventory: st.inventory,
     };
   }
 
@@ -269,32 +275,8 @@ class SwarmManager {
 
     worker.task = cleanMsg;
     worker.lastReport = '收到新指示，执行中';
-    worker.brain.handleMessage(
-      worker.controller,
-      `[主猫猫新任务] ${cleanMsg}`,
-      [],
-      (reply) => {
-        worker.lastReport = String(reply || '').slice(0, 140);
-        console.log(`[Swarm:${worker.name}] ${worker.lastReport}`);
-        this.whisperOwner(worker, reply);
-        this.onWorkerProgress(worker.name, worker.lastReport);
-      },
-      (finalReply) => {
-        const summary = String(finalReply || '任务已完成').trim();
-        if (summary && summary !== worker.lastReport) {
-          this.whisperOwner(worker, summary);
-        }
-        worker.lastReport = summary.slice(0, 140);
-        const finalStatus = worker.controller.getStatus();
-        console.log(`[Swarm:${worker.name}] Completed -> ${summary} (auto-dismissing)`);
-        setTimeout(() => {
-          if (this.workers.get(worker.name) === worker && !worker.brain?.busy) {
-            this.dismiss(worker.name);
-          }
-        }, 600);
-        this.onWorkerReport(worker.name, summary, finalStatus);
-      }
-    );
+    const { onProgress, onComplete } = this.makeWorkerCallbacks(worker);
+    worker.brain.handleMessage(worker.controller, `[主猫猫新任务] ${cleanMsg}`, [], onProgress, onComplete);
     return { ok: true, name: worker.name, started: true };
   }
 

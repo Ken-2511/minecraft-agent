@@ -1,10 +1,6 @@
 const { Vec3 } = require('vec3');
 const { goals } = require('mineflayer-pathfinder');
-
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-const toIds = (q) => (Array.isArray(q) ? q : String(q || '').split(','))
-  .map((s) => String(s || '').trim().toLowerCase().replace(/^minecraft:/, ''))
-  .filter(Boolean);
+const { sleep, toIds } = require('../utils');
 
 const FOOD_PRIORITY = [
   'golden_carrot', 'cooked_beef', 'cooked_porkchop', 'cooked_mutton',

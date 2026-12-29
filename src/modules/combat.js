@@ -1,14 +1,5 @@
 const { goals } = require('mineflayer-pathfinder');
-
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-const HOSTILE_MOBS = new Set([
-  'zombie', 'husk', 'drowned', 'zombie_villager', 'skeleton', 'stray', 'bogged', 'wither_skeleton',
-  'spider', 'cave_spider', 'creeper', 'witch', 'slime', 'phantom', 'pillager', 'vindicator',
-  'evoker', 'ravager', 'blaze', 'ghast', 'magma_cube', 'hoglin', 'piglin_brute', 'silverfish', 'endermite',
-]);
-const toIds = (q) => (Array.isArray(q) ? q : String(q || '').split(','))
-  .map((s) => String(s || '').trim().toLowerCase().replace(/^minecraft:/, ''))
-  .filter(Boolean);
+const { sleep, toIds, HOSTILE_MOBS, snapshotInventory, diffInventory } = require('../utils');
 const WEAPON_PRIORITY = [
   'netherite_sword', 'diamond_sword', 'iron_sword', 'stone_sword', 'golden_sword', 'wooden_sword',
   'netherite_axe', 'diamond_axe', 'iron_axe', 'stone_axe', 'wooden_axe',
@@ -118,8 +109,7 @@ module.exports = {
         await this.bot.lookAt(waterBlock.position.offset(0.5, 0.5, 0.5), true);
         await sleep(200);
 
-        const before = {};
-        for (const it of this.bot.inventory.items()) before[it.name] = (before[it.name] || 0) + it.count;
+        const before = snapshotInventory(this.bot);
 
         try {
           await Promise.race([
@@ -132,15 +122,11 @@ module.exports = {
           await sleep(500);
           caught++;
 
-          const after = {};
-          for (const it of this.bot.inventory.items()) after[it.name] = (after[it.name] || 0) + it.count;
+          const { produced } = diffInventory(before, snapshotInventory(this.bot));
           const gained = [];
-          for (const [k, v] of Object.entries(after)) {
-            if (v > (before[k] || 0)) {
-              const diff = v - (before[k] || 0);
-              gainedTotals[k] = (gainedTotals[k] || 0) + diff;
-              gained.push(`${k}x${diff}`);
-            }
+          for (const [k, diff] of Object.entries(produced)) {
+            gainedTotals[k] = (gainedTotals[k] || 0) + diff;
+            gained.push(`${k}x${diff}`);
           }
           if (onCatch && gained.length) onCatch(caught, targetCatches, gained.join('、'));
         } catch {

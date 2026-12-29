@@ -16,7 +16,8 @@
 │   ├── issues.js            # GitHub Issues 自动工单追踪（去重、隐私脱敏、自动抓取故障现场）
 │   ├── advisor.js           # 「请教高人」只读教练（支持 Antigravity CLI `agy -p --mode plan` 或 OpenRouter）
 │   ├── sandbox.js           # 权限隔离沙箱（Node vm）+ 安全 require('./...') + 后台长期任务
-│   ├── controller.js        # 总控：安全寻路（避荷叶）、状态感知、持久化小本本
+│   ├── controller.js        # 总控：安全寻路（避荷叶、穿开门）、状态感知、持久化小本本
+│   ├── utils.js             # 共享轻量工具（ID 归一化、库存对账、门/敌怪判断、工具取证提取）
 │   └── modules/             # 极薄底层原语（仅协议与物理封装）
 │       ├── navigation.js    # 寻路、荷叶脱困、地标管理
 │       ├── interaction.js   # raycast 挖掘、放方块、拾取掉落物、合成

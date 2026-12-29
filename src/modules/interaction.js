@@ -1,10 +1,6 @@
 const { Vec3 } = require('vec3');
 const { goals } = require('mineflayer-pathfinder');
-
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-const toIds = (q) => (Array.isArray(q) ? q : String(q || '').split(','))
-  .map((s) => String(s || '').trim().toLowerCase().replace(/^minecraft:/, ''))
-  .filter(Boolean);
+const { sleep, toIds, snapshotInventory, diffInventory } = require('../utils');
 
 const REPLACEABLE = new Set([
   'air', 'cave_air', 'void_air', 'short_grass', 'tall_grass',
@@ -496,22 +492,8 @@ module.exports = {
       };
     }
 
-    const snapshotInv = () => {
-      const m = {};
-      for (const it of this.bot.inventory.items()) m[it.name] = (m[it.name] || 0) + it.count;
-      return m;
-    };
-    const diffInv = (before, after) => {
-      const produced = {};
-      const consumed = {};
-      const allKeys = new Set([...Object.keys(before), ...Object.keys(after)]);
-      for (const k of allKeys) {
-        const diff = (after[k] || 0) - (before[k] || 0);
-        if (diff > 0) produced[k] = diff;
-        else if (diff < 0) consumed[k] = -diff;
-      }
-      return { produced, consumed };
-    };
+    const snapshotInv = () => snapshotInventory(this.bot);
+    const diffInv = diffInventory;
 
     let tableBlock = this.bot.findBlock({
       matching: this.mcData.blocksByName.crafting_table?.id,

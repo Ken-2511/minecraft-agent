@@ -2,22 +2,11 @@ const fs = require('fs');
 const path = require('path');
 const { Vec3 } = require('vec3');
 const { Movements } = require('mineflayer-pathfinder');
+const { HOSTILE_MOBS, isOpenPortalBlock } = require('./utils');
 const navigation = require('./modules/navigation');
 const interaction = require('./modules/interaction');
 const storage = require('./modules/storage');
 const combat = require('./modules/combat');
-
-function isOpenPortalBlock(b) {
-  if (!b || !b.name) return false;
-  const isDoorOrGate = (b.name.endsWith('_door') && !b.name.endsWith('trapdoor')) || b.name.endsWith('_fence_gate');
-  if (!isDoorOrGate) return false;
-  try {
-    const props = typeof b.getProperties === 'function' ? b.getProperties() : b.properties;
-    return props?.open === true || props?.open === 'true';
-  } catch {
-    return false;
-  }
-}
 
 function computeOpenPortalCenter(block, bx, by, bz) {
   let ox = 0.5;
@@ -28,10 +17,8 @@ function computeOpenPortalCenter(block, bx, by, bz) {
     const spanX = s[3] - s[0];
     const spanZ = s[5] - s[2];
     if (spanX < 0.5 && spanZ > 0.5) {
-      // Door leaf hugs west or east edge -> center in the remaining open X gap
       ox = s[0] < 0.5 ? (s[3] + 1) / 2 : s[0] / 2;
     } else if (spanZ < 0.5 && spanX > 0.5) {
-      // Door leaf hugs north or south edge -> center in the remaining open Z gap
       oz = s[2] < 0.5 ? (s[5] + 1) / 2 : s[2] / 2;
     }
   }
@@ -40,19 +27,6 @@ function computeOpenPortalCenter(block, bx, by, bz) {
 
 const NOTES_FILE = path.join(__dirname, '..', 'notes.json');
 const PASSIVE_MOBS = new Set(['cow', 'pig', 'sheep', 'chicken', 'rabbit', 'horse', 'villager', 'llama', 'trader_llama', 'wandering_trader', 'wolf', 'cat']);
-const HOSTILE_MOBS = new Set([
-  'zombie', 'husk', 'drowned', 'zombie_villager', 'skeleton', 'stray', 'bogged', 'wither_skeleton',
-  'spider', 'cave_spider', 'creeper', 'witch', 'slime', 'phantom', 'pillager', 'vindicator',
-  'evoker', 'ravager', 'blaze', 'ghast', 'magma_cube', 'hoglin', 'piglin_brute', 'silverfish', 'endermite',
-]);
-
-function normalizeIds(input) {
-  if (!input) return [];
-  const raw = Array.isArray(input) ? input : String(input).split(',');
-  return raw
-    .map((s) => String(s || '').trim().toLowerCase().replace(/^minecraft:/, ''))
-    .filter(Boolean);
-}
 
 function chatSafe(bot, text) {
   if (!text) return;
@@ -297,4 +271,4 @@ class BotController {
 
 Object.assign(BotController.prototype, navigation, interaction, storage, combat);
 
-module.exports = { BotController, chatSafe, HOSTILE_MOBS, normalizeIds };
+module.exports = { BotController, chatSafe, HOSTILE_MOBS };

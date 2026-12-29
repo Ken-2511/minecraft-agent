@@ -1,3 +1,5 @@
+const { extractRecentToolEvidence } = require('./utils');
+
 const MAX_CREATES_PER_HOUR = 5;
 
 function escapeRegex(str) {
@@ -42,32 +44,11 @@ class IssueTracker {
   }
 
   extractRecentEvidence(history = [], maxPairs = 5) {
-    if (!Array.isArray(history) || history.length === 0) return [];
-    const resultsById = new Map();
-    for (const m of history) {
-      if (m && m.role === 'tool' && m.tool_call_id) {
-        resultsById.set(m.tool_call_id, String(m.content || ''));
-      }
-    }
-
-    const pairs = [];
-    for (let i = history.length - 1; i >= 0 && pairs.length < maxPairs; i--) {
-      const m = history[i];
-      if (!m || m.role !== 'assistant' || !Array.isArray(m.tool_calls)) continue;
-      for (let j = m.tool_calls.length - 1; j >= 0 && pairs.length < maxPairs; j--) {
-        const tc = m.tool_calls[j];
-        const fnName = tc?.function?.name || '';
-        if (!fnName || fnName === 'github_issue' || fnName === 'sleep') continue;
-        const rawArgs = String(tc.function?.arguments || '');
-        const rawRes = resultsById.get(tc.id) || '(pending)';
-        pairs.push({
-          tool: fnName,
-          args: this.sanitize(rawArgs.length > 700 ? `${rawArgs.slice(0, 700)}...(truncated)` : rawArgs),
-          result: this.sanitize(rawRes.length > 700 ? `${rawRes.slice(0, 700)}...(truncated)` : rawRes),
-        });
-      }
-    }
-    return pairs.reverse();
+    return extractRecentToolEvidence(history, maxPairs, {
+      skipTools: ['github_issue', 'sleep'],
+      maxChars: 700,
+      transform: (s) => this.sanitize(s),
+    });
   }
 
   buildContextBlock({ model = '', isWorker = false, controller = null, history = [] } = {}) {

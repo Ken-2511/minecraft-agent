@@ -3,6 +3,7 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const { SANDBOX_API_DOCS } = require('./sandbox');
+const { extractRecentToolEvidence } = require('./utils');
 
 const DEFAULT_MAX_PER_HOUR = 10;
 const DEFAULT_TIMEOUT_SEC = 120;
@@ -21,34 +22,6 @@ function resolveAgyBin(configured = '') {
     } catch {}
   }
   return configured || 'agy';
-}
-
-function extractRecentToolEvidence(history = [], maxPairs = 5) {
-  if (!Array.isArray(history) || history.length === 0) return [];
-  const resultsById = new Map();
-  for (const m of history) {
-    if (m && m.role === 'tool' && m.tool_call_id) {
-      resultsById.set(m.tool_call_id, String(m.content || ''));
-    }
-  }
-  const pairs = [];
-  for (let i = history.length - 1; i >= 0 && pairs.length < maxPairs; i--) {
-    const m = history[i];
-    if (!m || m.role !== 'assistant' || !Array.isArray(m.tool_calls)) continue;
-    for (let j = m.tool_calls.length - 1; j >= 0 && pairs.length < maxPairs; j--) {
-      const tc = m.tool_calls[j];
-      const fnName = tc?.function?.name || '';
-      if (!fnName || fnName === 'sleep' || fnName === 'ask_advisor') continue;
-      const rawArgs = String(tc.function?.arguments || '');
-      const rawRes = resultsById.get(tc.id) || '(pending)';
-      pairs.push({
-        tool: fnName,
-        args: rawArgs.length > 500 ? `${rawArgs.slice(0, 500)}...(truncated)` : rawArgs,
-        result: rawRes.length > 500 ? `${rawRes.slice(0, 500)}...(truncated)` : rawRes,
-      });
-    }
-  }
-  return pairs.reverse();
 }
 
 function extractRecentOwnerMessages(history = [], maxCount = 2) {
@@ -130,7 +103,10 @@ class Advisor {
     const skills = typeof sandbox?.listSkills === 'function'
       ? sandbox.listSkills().map((s) => `${s.name}: ${s.description}`).join('\n- ')
       : '';
-    const evidence = extractRecentToolEvidence(history, 5);
+    const evidence = extractRecentToolEvidence(history, 5, {
+      skipTools: ['sleep', 'ask_advisor'],
+      maxChars: 500,
+    });
     const ownerMsgs = extractRecentOwnerMessages(history, 2);
 
     const blocks = [

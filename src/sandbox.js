@@ -3,10 +3,7 @@ const path = require('path');
 const vm = require('vm');
 const { Vec3 } = require('vec3');
 const { goals } = require('mineflayer-pathfinder');
-
-const toIds = (q) => (Array.isArray(q) ? q : String(q || '').split(','))
-  .map((s) => String(s || '').trim().toLowerCase().replace(/^minecraft:/, ''))
-  .filter(Boolean);
+const { toIds, isOpenPortalBlock } = require('./utils');
 
 const SKILLS_DIR = path.join(__dirname, '..', 'skills');
 const BACKUPS_DIR = path.join(SKILLS_DIR, '.backups');
@@ -60,22 +57,9 @@ class CodeSandbox {
   }
 
   parseSkillFile(filePath) {
-    const ext = path.extname(filePath).toLowerCase();
-    const baseName = path.basename(filePath, ext);
+    const baseName = path.basename(filePath, '.js');
     const stat = fs.statSync(filePath);
-    if (ext === '.json') {
-      const data = JSON.parse(fs.readFileSync(filePath, 'utf8'));
-      return {
-        name: data.name || baseName,
-        description: data.description || baseName,
-        longRunning: Boolean(data.longRunning),
-        code: data.code || '',
-        createdAt: data.createdAt || stat.mtime.toISOString(),
-        filePath,
-      };
-    }
-    const raw = fs.readFileSync(filePath, 'utf8');
-    const lines = raw.split(/\r?\n/);
+    const lines = fs.readFileSync(filePath, 'utf8').split(/\r?\n/);
     let description = baseName;
     let longRunning = false;
     let bodyStart = 0;
@@ -106,39 +90,24 @@ class CodeSandbox {
 
   listSkills() {
     fs.mkdirSync(SKILLS_DIR, { recursive: true });
-    const files = fs.readdirSync(SKILLS_DIR).filter((f) => f.endsWith('.js') || f.endsWith('.json'));
-    const byName = new Map();
-    for (const f of files) {
+    const out = [];
+    for (const f of fs.readdirSync(SKILLS_DIR).filter((x) => x.endsWith('.js'))) {
       try {
-        const parsed = this.parseSkillFile(path.join(SKILLS_DIR, f));
-        // Prefer .js if both .js and .json exist for the same name
-        if (!byName.has(parsed.name) || f.endsWith('.js')) {
-          byName.set(parsed.name, {
-            name: parsed.name,
-            description: parsed.description,
-            longRunning: parsed.longRunning,
-            createdAt: parsed.createdAt,
-          });
-        }
+        const p = this.parseSkillFile(path.join(SKILLS_DIR, f));
+        out.push({ name: p.name, description: p.description, longRunning: p.longRunning, createdAt: p.createdAt });
       } catch {}
     }
-    return [...byName.values()].sort((a, b) => a.name.localeCompare(b.name));
+    return out.sort((a, b) => a.name.localeCompare(b.name));
   }
 
   loadSkill(name) {
     const clean = sanitizeSkillName(name);
-    for (const ext of ['.js', '.json']) {
-      const exact = path.join(SKILLS_DIR, `${clean}${ext}`);
-      if (fs.existsSync(exact)) return this.parseSkillFile(exact);
-    }
-    const all = this.listSkills();
-    const hit = all.find((s) => s.name.includes(clean) || clean.includes(s.name) || (s.description || '').includes(name));
+    const exact = path.join(SKILLS_DIR, `${clean}.js`);
+    if (fs.existsSync(exact)) return this.parseSkillFile(exact);
+    const hit = this.listSkills().find((s) => s.name.includes(clean) || clean.includes(s.name) || (s.description || '').includes(name));
     if (hit) {
-      const hitClean = sanitizeSkillName(hit.name);
-      for (const ext of ['.js', '.json']) {
-        const p = path.join(SKILLS_DIR, `${hitClean}${ext}`);
-        if (fs.existsSync(p)) return this.parseSkillFile(p);
-      }
+      const p = path.join(SKILLS_DIR, `${sanitizeSkillName(hit.name)}.js`);
+      if (fs.existsSync(p)) return this.parseSkillFile(p);
     }
     return null;
   }
@@ -148,12 +117,8 @@ class CodeSandbox {
     fs.mkdirSync(BACKUPS_DIR, { recursive: true });
     const clean = sanitizeSkillName(name);
     const targetPath = path.join(SKILLS_DIR, `${clean}.js`);
-    const legacyJson = path.join(SKILLS_DIR, `${clean}.json`);
     if (fs.existsSync(targetPath)) {
       fs.copyFileSync(targetPath, path.join(BACKUPS_DIR, `${clean}-${Date.now()}.js`));
-    } else if (fs.existsSync(legacyJson)) {
-      fs.copyFileSync(legacyJson, path.join(BACKUPS_DIR, `${clean}-${Date.now()}.json`));
-      fs.unlinkSync(legacyJson);
     }
     const descClean = String(description || clean).replace(/[\r\n]+/g, ' ').trim();
     const header = [
@@ -161,14 +126,9 @@ class CodeSandbox {
       ...(longRunning ? ['// @longRunning true'] : []),
       '',
     ].join('\n');
-    fs.writeFileSync(targetPath, `${header}${String(code || '').trim()}\n`);
-    return {
-      name: clean,
-      description: descClean,
-      code: String(code || '').trim(),
-      longRunning: Boolean(longRunning),
-      createdAt: new Date().toISOString(),
-    };
+    const trimmed = String(code || '').trim();
+    fs.writeFileSync(targetPath, `${header}${trimmed}\n`);
+    return { name: clean, description: descClean, code: trimmed, longRunning: Boolean(longRunning), createdAt: new Date().toISOString() };
   }
 
   deleteSkill(name) {
@@ -361,24 +321,13 @@ class CodeSandbox {
 
         // Precheck target standability when caller asks to stand tightly on a specific block (range <= 1.2)
         if (r <= 1.2) {
-          const isOpenPortal = (blk) => {
-            if (!blk || !blk.name) return false;
-            const isDoorOrGate = (blk.name.endsWith('_door') && !blk.name.endsWith('trapdoor')) || blk.name.endsWith('_fence_gate');
-            if (!isDoorOrGate) return false;
-            try {
-              const props = typeof blk.getProperties === 'function' ? blk.getProperties() : blk.properties;
-              return props?.open === true || props?.open === 'true';
-            } catch {
-              return false;
-            }
-          };
           const feetBlk = bot.blockAt(new Vec3(tx, ty, tz));
           const headBlk = bot.blockAt(new Vec3(tx, ty + 1, tz));
           const floorBlk = bot.blockAt(new Vec3(tx, ty - 1, tz));
-          if (feetBlk && feetBlk.boundingBox === 'block' && !isOpenPortal(feetBlk)) {
+          if (feetBlk && feetBlk.boundingBox === 'block' && !isOpenPortalBlock(feetBlk)) {
             return { ok: false, reason: 'target_occupied', block: feetBlk.name, start, end: start, distance: distTo(start) };
           }
-          if (headBlk && headBlk.boundingBox === 'block' && !isOpenPortal(headBlk)) {
+          if (headBlk && headBlk.boundingBox === 'block' && !isOpenPortalBlock(headBlk)) {
             return { ok: false, reason: 'no_headroom', block: headBlk.name, start, end: start, distance: distTo(start) };
           }
           if (r <= 0.8 && floorBlk && floorBlk.boundingBox !== 'block' && floorBlk.name !== 'water') {
