@@ -4,6 +4,7 @@ const HOSTILE_MOBS = new Set([
   'zombie', 'husk', 'drowned', 'zombie_villager', 'skeleton', 'stray', 'bogged', 'wither_skeleton',
   'spider', 'cave_spider', 'creeper', 'witch', 'slime', 'phantom', 'pillager', 'vindicator',
   'evoker', 'ravager', 'blaze', 'ghast', 'magma_cube', 'hoglin', 'piglin_brute', 'silverfish', 'endermite',
+  'breeze', 'creaking', 'zoglin', 'guardian', 'elder_guardian', 'shulker', 'vex', 'warden',
 ]);
 
 const PASSIVE_MOBS = new Set([
@@ -15,12 +16,10 @@ const FOOD_PRIORITY = [
   'golden_carrot', 'cooked_beef', 'cooked_porkchop', 'cooked_mutton',
   'cooked_salmon', 'cooked_chicken', 'cooked_cod', 'bread', 'baked_potato',
   'cooked_rabbit', 'apple', 'carrot', 'sweet_berries', 'melon_slice',
-  'beef', 'porkchop', 'mutton', 'chicken', 'potato',
+  'beef', 'porkchop', 'mutton', 'potato',
 ];
 
 const FUEL_CAPACITY = {
-  coal_block: 80,
-  blaze_rod: 12,
   coal: 8,
   charcoal: 8,
   oak_planks: 1.5, spruce_planks: 1.5, birch_planks: 1.5, jungle_planks: 1.5,
@@ -28,6 +27,8 @@ const FUEL_CAPACITY = {
   oak_log: 1.5, spruce_log: 1.5, birch_log: 1.5, jungle_log: 1.5,
   acacia_log: 1.5, dark_oak_log: 1.5, cherry_log: 1.5, mangrove_log: 1.5,
   stick: 0.5,
+  blaze_rod: 12,
+  coal_block: 80,
 };
 
 const FUEL_PRIORITY = Object.keys(FUEL_CAPACITY);
@@ -38,7 +39,7 @@ const WEAPON_PRIORITY = [
 ];
 
 const ITEM_GROUPS = {
-  '#log': (n) => n.endsWith('_log') || n.endsWith('_stem'),
+  '#log': (n) => n.endsWith('_log') || n === 'crimson_stem' || n === 'warped_stem',
   '#planks': (n) => n.endsWith('_planks'),
   '#wool': (n) => n.endsWith('_wool'),
   '#sapling': (n) => n.endsWith('_sapling'),

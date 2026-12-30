@@ -12,9 +12,13 @@ while (!api.cancelled()) {
     continue;
   }
 
+  if (me.food <= 14) {
+    await api.eat();
+  }
+
   const hostiles = api.entities({ kind: 'hostile', radius: guardRange + 4, max: 4 });
   const ref = me.owner || me.pos;
-  const threat = hostiles.find((h) => Math.hypot(h.x - ref.x, h.z - ref.z) <= guardRange);
+  const threat = hostiles.find((h) => h.name !== 'creeper' && Math.hypot(h.x - ref.x, h.z - ref.z) <= guardRange);
 
   if (threat) {
     api.status(`击退 ${threat.name}`);

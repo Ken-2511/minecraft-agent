@@ -114,32 +114,34 @@ class SwarmManager {
         const controller = new BotController(bot, mcData, this.ownerName);
         const brain = this.createWorkerBrain(workerName);
 
-        const foodInterval = setInterval(async () => {
-          if (!controller) return;
-          await controller.tryAutoEat().catch(() => {});
-        }, 5000);
-
         const worker = {
           name: workerName,
           bot,
           controller,
           brain,
-          foodInterval,
           task: '',
           lastReport: '',
           startedAt: Date.now(),
+          onDeathReport: null,
         };
         this.workers.set(workerName, worker);
 
         bot.on('death', () => {
           controller.cancelCurrentTask();
-          worker.lastReport = '在任务中挂掉并重生了';
-          console.log(`[Swarm:${workerName}] Died & respawning`);
+          brain.markStopped();
+          worker.lastReport = '在任务中挂掉并自动撤退';
+          console.log(`[Swarm:${workerName}] Died -> reporting & dismissing`);
+          if (typeof worker.onDeathReport === 'function') {
+            const reportFn = worker.onDeathReport;
+            worker.onDeathReport = null;
+            reportFn('在任务中意外死亡，已自动撤退下线');
+          } else {
+            this.dismiss(workerName);
+          }
         });
         bot.on('kicked', (r) => console.warn(`[Swarm:${workerName}] Kicked:`, r));
         bot.on('error', (e) => console.error(`[Swarm:${workerName}] Error:`, e?.message || e));
         bot.on('end', () => {
-          clearInterval(foodInterval);
           if (this.workers.get(workerName) === worker) {
             this.workers.delete(workerName);
           }
@@ -216,6 +218,7 @@ class SwarmManager {
     });
 
     const { onProgress, onComplete } = this.makeWorkerCallbacks(worker);
+    worker.onDeathReport = onComplete;
     worker.brain.runForked({
       controller: worker.controller,
       forkedHistory,
@@ -235,6 +238,7 @@ class SwarmManager {
   }
 
   makeWorkerCallbacks(worker) {
+    let completed = false;
     return {
       onProgress: (text) => {
         worker.lastReport = String(text || '').slice(0, 140);
@@ -243,6 +247,9 @@ class SwarmManager {
         this.onWorkerProgress(worker.name, worker.lastReport);
       },
       onComplete: (reportText) => {
+        if (completed) return;
+        completed = true;
+        worker.onDeathReport = null;
         const summary = String(reportText || '任务已完成').trim();
         if (summary && summary !== worker.lastReport) {
           this.whisperOwner(worker, summary);
@@ -276,6 +283,7 @@ class SwarmManager {
     worker.task = cleanMsg;
     worker.lastReport = '收到新指示，执行中';
     const { onProgress, onComplete } = this.makeWorkerCallbacks(worker);
+    worker.onDeathReport = onComplete;
     worker.brain.handleMessage(worker.controller, `[主猫猫新任务] ${cleanMsg}`, [], onProgress, onComplete);
     return { ok: true, name: worker.name, started: true };
   }
@@ -322,7 +330,7 @@ class SwarmManager {
     }
     const worker = [...this.workers.values()].find((w) => w.name.toLowerCase() === q);
     if (!worker) return { ok: false, error: `分身 ${name} 当前不在线` };
-    clearInterval(worker.foodInterval);
+    worker.onDeathReport = null;
     try { worker.controller.stopAll(); } catch {}
     try { worker.brain.markStopped(); } catch {}
     this.workers.delete(worker.name);

@@ -47,7 +47,7 @@ class BotController {
     this.bgTask = null;
     this.mode = 'idle';
     this.eatBusy = false;
-    this._activeAction = null;
+    this._actionLock = null; // { name, token, promise }
     this._eventSink = null;
     this._lastHealth = typeof bot.health === 'number' ? bot.health : 20;
 
@@ -143,32 +143,43 @@ class BotController {
   }
 
   get actionBusy() {
-    return Boolean(this._activeAction);
+    return Boolean(this._actionLock);
   }
 
-  async runExclusive(actionName, fn) {
-    if (this._activeAction) {
-      throw new Error(`上一个动作 ${this._activeAction} 尚未完成（是不是漏写了 await？禁止并发调用世界动作）`);
+  get _activeAction() {
+    return this._actionLock?.name || null;
+  }
+
+  isCancelled(token) {
+    if (token !== undefined && token !== null) {
+      return Boolean(this.cancelled || this.taskToken !== token);
     }
-    this._activeAction = actionName;
+    return Boolean(this.cancelled);
+  }
+
+  async runExclusive(actionName, token, fn) {
+    if (this._actionLock) {
+      if (this._actionLock.token === token) {
+        throw new Error(`上一个动作 ${this._actionLock.name} 尚未完成（是不是漏写了 await？禁止并发调用世界动作）`);
+      }
+      // Lock belongs to a stale/cancelled previous task: wait briefly for it to wind down cleanly
+      await Promise.race([
+        this._actionLock.promise.catch(() => {}),
+        new Promise((r) => setTimeout(r, 2500)),
+      ]);
+      if (this._actionLock && this._actionLock.token !== token) {
+        this._actionLock = null;
+      }
+    }
+    let release;
+    const done = new Promise((r) => { release = r; });
+    const lock = { name: actionName, token, promise: done };
+    this._actionLock = lock;
     try {
       return await fn();
     } finally {
-      if (this._activeAction === actionName) this._activeAction = null;
-    }
-  }
-
-  async tryAutoEat() {
-    if (this._activeAction || this.eatBusy || this.mode === 'busy') return false;
-    if (typeof this.bot.food !== 'number' || this.bot.food > 14) return false;
-    this._activeAction = 'auto_eat';
-    try {
-      await this.eatFood();
-      return true;
-    } catch {
-      return false;
-    } finally {
-      if (this._activeAction === 'auto_eat') this._activeAction = null;
+      if (this._actionLock === lock) this._actionLock = null;
+      release();
     }
   }
 

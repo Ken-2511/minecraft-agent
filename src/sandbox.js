@@ -45,7 +45,7 @@ const LEGACY_API_HINTS = {
   getPlace: 'api.landmark(name)',
   deletePlace: '顶层 memory(action="landmark_del") 工具',
   digAt: 'api.dig(pos, {collect?, force?, noMove?})',
-  placeBlock: 'api.place(pos, item, {against?, facing?, text?, noMove?})',
+  placeBlock: 'api.place(pos, item, {against?, text?, noMove?})',
   setSignText: 'api.useBlock(pos, {text})',
   useItemOnBlock: 'api.useBlock(pos, {item?})（倒水请用 api.place(pos, "water_bucket")）',
   activateItem: 'api.useItem(item?, {offHand?, holdMs?})',
@@ -85,7 +85,7 @@ const SANDBOX_API_DOCS = `
 
 - 方块/物品/实体/容器（async，自动走近目标）:
   await api.dig(pos, {collect=true, force=false, noMove=false}?) -> {ok, was, after, got}（自动选工具、防空手挖石头、防岩浆与正脚下）
-  await api.place(pos, item, {against?, facing?, text?, back?, standing?, noMove?}?) -> {ok, placed, before, after}（放方块/告示牌+写字/倒水 place(空气坑,'water_bucket') 会射线防挡并核验 fluid.source / 播种 place(耕地上方,'wheat_seeds')）
+  await api.place(pos, item, {against?, text?, back?, standing?, noMove?}?) -> {ok, placed, before, after}（放方块/告示牌+写字/倒水 place(空气坑,'water_bucket') 会射线防挡并核验 fluid.source / 播种 place(耕地上方,'wheat_seeds')）
   await api.useBlock(pos, {item?, text?, back?, noMove?}?) -> {ok, before, after, used?, got?}（开关门/锄地/骨粉/改告示牌 text/对床睡觉/空桶舀静态水源 {item:'bucket'}）
   await api.useItem(item?, {offHand=false, holdMs=0}?) -> {ok, changed, held, used, got}（原始手持右键：扔雪球/拉弓举盾 holdMs，效果看 changed）
   await api.useEntity(entity, item?) -> {ok, target, used?, got?, vehicle?}（喂动物繁殖/剪羊毛/挤奶/上船骑马）
@@ -114,8 +114,6 @@ function stripCodeFences(text) {
   let s = String(text || '').trim();
   const match = s.match(/```(?:javascript|js)?\s*([\s\S]*?)```/i);
   if (match) s = match[1].trim();
-  const fnWrap = s.match(/^async\s+function\s*\w*\s*\([^)]*\)\s*\{([\s\S]*)\}\s*$/);
-  if (fnWrap) s = fnWrap[1].trim();
   return s;
 }
 
@@ -273,9 +271,10 @@ class CodeSandbox {
       if (typeof specifier !== 'string' || !specifier.startsWith('./') || specifier.includes('..')) {
         throw new Error(`require 只允许加载 skills/ 内的相对路径（如 './map2d'），收到: ${specifier}`);
       }
+      const lowerSpec = specifier.toLowerCase();
       const candidates = specifier.endsWith('.js')
-        ? [path.resolve(skillsRoot, specifier)]
-        : [path.resolve(skillsRoot, `${specifier}.js`)];
+        ? [path.resolve(skillsRoot, specifier), path.resolve(skillsRoot, lowerSpec)]
+        : [path.resolve(skillsRoot, `${specifier}.js`), path.resolve(skillsRoot, `${lowerSpec}.js`)];
 
       const resolved = candidates.find(
         (p) => (p.startsWith(skillsRoot + path.sep)) && fs.existsSync(p) && fs.statSync(p).isFile()
@@ -339,7 +338,7 @@ class CodeSandbox {
     const trackAction = async (opName, targetHint, fn) => {
       if (isCancelled()) return { ok: false, reason: 'cancelled' };
       execState.actions++;
-      const res = await controller.runExclusive(opName, fn);
+      const res = await controller.runExclusive(opName, taskToken, fn);
       if (res && res.ok === false) {
         execState.failedCount++;
         if (execState.failed.length < 5) {
@@ -439,7 +438,8 @@ class CodeSandbox {
           if (!pk) continue;
           if (where) {
             let match = true;
-            for (const [k, v] of Object.entries(where)) {
+            for (const [k, rawV] of Object.entries(where)) {
+              const v = rawV === 'true' ? true : rawV === 'false' ? false : (typeof rawV === 'string' && /^-?\d+$/.test(rawV) ? Number(rawV) : rawV);
               const actual = pk.props[k] !== undefined ? pk.props[k] : pk.fluid?.[k];
               if (actual !== v) { match = false; break; }
             }
@@ -505,7 +505,7 @@ class CodeSandbox {
         const hint = target === 'owner'
           ? 'owner'
           : (target && typeof target === 'object' && target.x !== undefined ? [Math.floor(target.x), target.y !== undefined ? Math.floor(target.y) : null, Math.floor(target.z)] : null);
-        return trackAction('goto', hint, () => controller.gotoTarget(target, opts));
+        return trackAction('goto', hint, () => controller.gotoTarget(target, opts, taskToken));
       },
 
       lookAt: async (target) => {
@@ -537,17 +537,17 @@ class CodeSandbox {
         });
       },
 
-      pickup: (radius = 6) => trackAction('pickup', null, () => controller.collectNearbyDrops(radius)),
+      pickup: (radius = 6) => trackAction('pickup', null, () => controller.collectNearbyDrops(radius, taskToken)),
 
       // --- 3. World, Item, Entity, Container Actions ---
       dig: (pos, opts = {}) => {
         const p = normPos(pos, { label: 'pos' });
-        return trackAction('dig', [p.x, p.y, p.z], () => controller.digPos(p, opts));
+        return trackAction('dig', [p.x, p.y, p.z], () => controller.digPos(p, opts, taskToken));
       },
 
       place: (pos, item, opts = {}) => {
         const p = normPos(pos, { label: 'pos' });
-        return trackAction('place', [p.x, p.y, p.z], () => controller.placePos(p, item, opts));
+        return trackAction('place', [p.x, p.y, p.z], () => controller.placePos(p, item, opts, taskToken));
       },
 
       useBlock: (pos, opts = {}) => {
@@ -557,15 +557,15 @@ class CodeSandbox {
 
       useItem: (item = '', opts = {}) => trackAction('useItem', null, () => controller.useItemRaw(item, opts)),
 
-      useEntity: (entity, item = '') => trackAction('useEntity', null, () => controller.useEntityTarget(entity, item)),
+      useEntity: (entity, item = '') => trackAction('useEntity', null, () => controller.useEntityTarget(entity, item, taskToken)),
 
-      attack: (target, opts = {}) => trackAction('attack', null, () => controller.attackTarget(target, opts)),
+      attack: (target, opts = {}) => trackAction('attack', null, () => controller.attackTarget(target, opts, taskToken)),
 
       equip: (item, slot = 'auto') => trackAction('equip', null, () => controller.equipItem(item, slot)),
 
       drop: (item, count) => trackAction('drop', null, () => controller.dropItem(item, count)),
 
-      craft: (item, count = 1) => trackAction('craft', null, () => controller.craftItem(item, count)),
+      craft: (item, count = 1) => trackAction('craft', null, () => controller.craftItem(item, count, taskToken)),
 
       chest: (pos, spec = null) => {
         const p = normPos(pos, { label: 'pos' });
@@ -713,11 +713,11 @@ class CodeSandbox {
         }),
       ]);
       if (execState.died) status = 'died';
-      else if (controller.cancelled || controller.taskToken !== myToken) status = 'cancelled';
-      else if (execState.failedCount > 0) status = 'partial';
+      else if (controller.isCancelled(myToken)) status = 'cancelled';
+      else if (execState.failedCount > 0 || (result && typeof result === 'object' && (result.ok === false || Boolean(result.error)))) status = 'partial';
     } catch (e) {
       runError = String(e?.message || e);
-      status = execState.died ? 'died' : runError.includes('超时') ? 'timeout' : 'error';
+      status = execState.died ? 'died' : runError === '脚本执行超时（上限 60 秒）' ? 'timeout' : 'error';
     } finally {
       clearTimeout(timer);
       controller._eventSink = null;

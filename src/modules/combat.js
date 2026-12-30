@@ -43,11 +43,14 @@ module.exports = {
     return null;
   },
 
-  async attackTarget(target, opts = {}) {
+  async attackTarget(target, opts = {}, token = undefined) {
     checkUnknownOpts(opts, ['once', 'timeoutMs'], 'api.attack');
     const entity = this.resolveEntity(target);
     if (!entity || !entity.isValid) {
       return { ok: false, reason: 'not_found', killed: false, hint: `附近找不到可攻击目标: ${typeof target === 'string' ? target : target?.id || target}` };
+    }
+    if (entity.type === 'player') {
+      return { ok: false, reason: 'forbidden_target', killed: false, target: entity.username || entity.name, hint: '禁止攻击玩家或主人' };
     }
     const targetName = entity.name || entity.username || 'unknown';
     const once = Boolean(opts?.once);
@@ -58,7 +61,7 @@ module.exports = {
     if (once) {
       if (entity.position.distanceTo(this.bot.entity.position) > 3.2) {
         try {
-          await this.gotoGoal(new goals.GoalNear(entity.position.x, entity.position.y, entity.position.z, 2.5), Math.min(8000, timeoutMs));
+          await this.gotoGoal(new goals.GoalNear(entity.position.x, entity.position.y, entity.position.z, 2.5), Math.min(8000, timeoutMs), token);
         } catch {}
       }
       if (!entity.isValid) return { ok: true, target: targetName, killed: true };
@@ -73,18 +76,18 @@ module.exports = {
 
     this.bot.pvp.attack(entity);
     const deadline = Date.now() + timeoutMs;
-    while (Date.now() < deadline && !this.cancelled && this.bot.pvp.target && entity.isValid) {
+    while (Date.now() < deadline && !this.isCancelled(token) && this.bot.pvp.target && entity.isValid) {
       await sleep(200);
     }
     try { this.bot.pvp.stop(); } catch {}
     const killed = !entity.isValid;
-    if (this.cancelled) return { ok: false, reason: 'cancelled', target: targetName, killed };
+    if (this.isCancelled(token)) return { ok: false, reason: 'cancelled', target: targetName, killed };
     return killed
       ? { ok: true, target: targetName, killed: true }
       : { ok: false, reason: 'timeout', target: targetName, killed: false, hint: `超时未击杀 ${targetName}（目标仍存活）` };
   },
 
-  async useEntityTarget(target, itemId = '') {
+  async useEntityTarget(target, itemId = '', token = undefined) {
     const entity = this.resolveEntity(target);
     if (!entity || !entity.isValid) {
       return { ok: false, reason: 'not_found', hint: '目标实体不存在或已离开' };
@@ -98,7 +101,7 @@ module.exports = {
 
     if (entity.position.distanceTo(this.bot.entity.position) > 3.4) {
       try {
-        await this.gotoGoal(new goals.GoalNear(entity.position.x, entity.position.y, entity.position.z, 2.2), 10000);
+        await this.gotoGoal(new goals.GoalNear(entity.position.x, entity.position.y, entity.position.z, 2.2), 10000, token);
       } catch {}
     }
     if (!entity.isValid) return { ok: false, reason: 'not_found', target: targetName, hint: '走近时目标已消失' };
@@ -111,6 +114,9 @@ module.exports = {
     await this.bot.lookAt(entity.position.offset(0, (entity.height || 1.0) * 0.6, 0), true);
     await sleep(80);
 
+    let openedWin = null;
+    const onWin = (w) => { openedWin = w; };
+    this.bot.once('windowOpen', onWin);
     try {
       if (itemId && typeof this.bot.useOn === 'function') {
         await this.bot.useOn(entity);
@@ -120,6 +126,11 @@ module.exports = {
       await sleep(240);
     } catch (e) {
       return { ok: false, reason: 'interact_failed', target: targetName, hint: String(e?.message || e) };
+    } finally {
+      this.bot.removeListener('windowOpen', onWin);
+      if (openedWin) {
+        try { await this.bot.closeWindow(openedWin); } catch {}
+      }
     }
 
     const { produced, consumed } = diffInventory(beforeInv, snapshotInventory(this.bot));

@@ -36,7 +36,8 @@ module.exports = {
     return true;
   },
 
-  async gotoGoalOnce(goal, timeoutMs = 20000) {
+  async gotoGoalOnce(goal, timeoutMs = 20000, token = undefined) {
+    if (this.isCancelled(token)) throw new Error('任务已取消');
     this.bot.pathfinder.setMovements(this.movements);
     return new Promise((resolve, reject) => {
       let finished = false;
@@ -57,6 +58,13 @@ module.exports = {
         }
       };
       const onPathUpdate = (r) => {
+        if (!finished && this.isCancelled(token)) {
+          finished = true;
+          this.bot.pathfinder.setGoal(null);
+          cleanup();
+          reject(new Error('任务已取消'));
+          return;
+        }
         if (r.status === 'noPath' && !finished) {
           finished = true;
           this.bot.pathfinder.setGoal(null);
@@ -65,7 +73,14 @@ module.exports = {
         }
       };
       const onStop = () => {
-        if (!finished && this.cancelled) {
+        if (!finished && this.isCancelled(token)) {
+          finished = true;
+          cleanup();
+          reject(new Error('任务已取消'));
+        }
+      };
+      const onGoalUpdated = (newGoal) => {
+        if (!finished && newGoal === null && this.isCancelled(token)) {
           finished = true;
           cleanup();
           reject(new Error('任务已取消'));
@@ -76,33 +91,35 @@ module.exports = {
         this.bot.removeListener('goal_reached', onReached);
         this.bot.removeListener('path_update', onPathUpdate);
         this.bot.removeListener('path_reset', onStop);
+        this.bot.removeListener('goal_updated', onGoalUpdated);
       };
 
       this.bot.on('goal_reached', onReached);
       this.bot.on('path_update', onPathUpdate);
       this.bot.on('path_reset', onStop);
+      this.bot.on('goal_updated', onGoalUpdated);
       this.bot.pathfinder.setGoal(goal);
     });
   },
 
-  async gotoGoal(goal, timeoutMs = 20000) {
+  async gotoGoal(goal, timeoutMs = 20000, token = undefined) {
     if (this.isOnLilyPad()) await this.escapeLilyPad();
     try {
-      return await this.gotoGoalOnce(goal, timeoutMs);
+      return await this.gotoGoalOnce(goal, timeoutMs, token);
     } catch (err) {
-      if (!this.cancelled && this.isOnLilyPad()) {
+      if (!this.isCancelled(token) && this.isOnLilyPad()) {
         await this.escapeLilyPad();
-        return await this.gotoGoalOnce(goal, timeoutMs);
+        return await this.gotoGoalOnce(goal, timeoutMs, token);
       }
       throw err;
     }
   },
 
   // Unified v2 goto: accepts {x,y,z}, {x,z}, [x,y,z], [x,z], entity obj, or 'owner'
-  async gotoTarget(target, opts = {}) {
+  async gotoTarget(target, opts = {}, token = undefined) {
     checkUnknownOpts(opts, ['range', 'exact', 'timeoutMs'], 'api.goto');
     const from = this.getFlooredPos();
-    if (this.cancelled) return { ok: false, reason: 'cancelled', from, to: from, dist: null };
+    if (this.isCancelled(token)) return { ok: false, reason: 'cancelled', from, to: from, dist: null };
 
     let dest;
     if (target === 'owner') {
@@ -132,7 +149,16 @@ module.exports = {
     }
 
     const exact = Boolean(opts?.exact);
-    const range = exact ? 0.8 : Math.max(0.5, Number(opts?.range ?? 2));
+    let range = 2;
+    if (exact) {
+      range = 0.8;
+    } else if (opts?.range !== undefined) {
+      const r = Number(opts.range);
+      if (!Number.isFinite(r) || r <= 0) {
+        throw new Error(`api.goto 的 range 必须是正数，收到: ${JSON.stringify(opts.range)}`);
+      }
+      range = Math.max(0.5, r);
+    }
     const timeoutMs = Math.max(2000, Math.min(45000, Number(opts?.timeoutMs) || 20000));
     const distOf = (p) => {
       if (!p) return null;
@@ -160,7 +186,7 @@ module.exports = {
     const deadline = Date.now() + timeoutMs;
     try {
       // Segmented approach for long-distance travel (> 60 blocks) to avoid unloaded-chunk path stalls
-      while (!this.cancelled && Date.now() < deadline) {
+      while (!this.isCancelled(token) && Date.now() < deadline) {
         const cur = this.getFlooredPos();
         if (!cur) break;
         const horiz = Math.hypot(dest.x - cur.x, dest.z - cur.z);
@@ -169,27 +195,28 @@ module.exports = {
           const step = 45 / horiz;
           const midX = Math.floor(cur.x + (dest.x - cur.x) * step);
           const midZ = Math.floor(cur.z + (dest.z - cur.z) * step);
-          await this.gotoGoal(new goals.GoalXZ(midX, midZ), Math.min(12000, leftMs));
+          await this.gotoGoal(new goals.GoalXZ(midX, midZ), Math.min(12000, leftMs), token);
           continue;
         }
         const goal = dest.xzOnly
           ? new goals.GoalXZ(dest.x, dest.z)
           : new goals.GoalNear(dest.x, dest.y, dest.z, range);
-        await this.gotoGoal(goal, leftMs);
+        await this.gotoGoal(goal, leftMs, token);
         break;
       }
 
       const to = this.getFlooredPos();
       const d = distOf(to);
-      if (this.cancelled) return { ok: false, reason: 'cancelled', from, to, dist: d };
-      const ok = d !== null && d <= Math.max(range + 1.1, dest.xzOnly ? 2.5 : range + 1.1);
+      if (this.isCancelled(token)) return { ok: false, reason: 'cancelled', from, to, dist: d };
+      const maxDist = exact ? 1.0 : (dest.xzOnly ? 2.5 : range + 1.1);
+      const ok = d !== null && d <= maxDist;
       return ok
         ? { ok: true, from, to, dist: d }
         : { ok: false, reason: 'timeout', hint: `未能到达目标（当前距离 ${d} 格）`, from, to, dist: d };
     } catch (e) {
       const to = this.getFlooredPos();
       const msg = String(e?.message || e);
-      const reason = this.cancelled ? 'cancelled' : msg.includes('超时') ? 'timeout' : msg.includes('路线') ? 'no_path' : 'move_failed';
+      const reason = this.isCancelled(token) ? 'cancelled' : msg.includes('超时') ? 'timeout' : msg.includes('路线') ? 'no_path' : 'move_failed';
       return {
         ok: false,
         reason,
@@ -209,15 +236,16 @@ module.exports = {
       return { ok: false, reason: 'not_found', error: `附近找不到玩家 ${targetName}（可能距离太远或未加载）。` };
     }
     this.cancelCurrentTask();
+    const myToken = this.taskToken;
     this.cancelled = false;
     this.mode = 'busy';
     try {
-      const res = await this.gotoTarget(entity, { range: 2, timeoutMs: 30000 });
+      const res = await this.gotoTarget(entity, { range: 2, timeoutMs: 30000 }, myToken);
       return res.ok
         ? { ok: true, to: res.to, message: `已经跑到 ${targetName} 身边了。` }
         : { ok: false, reason: res.reason, error: `跑向 ${targetName} 失败：${res.hint || res.reason}` };
     } finally {
-      this.mode = 'idle';
+      if (this.taskToken === myToken) this.mode = 'idle';
     }
   },
 
@@ -317,15 +345,16 @@ module.exports = {
       };
     }
     this.cancelCurrentTask();
+    const myToken = this.taskToken;
     this.cancelled = false;
     this.mode = 'busy';
     try {
-      const res = await this.gotoTarget(lm, { range: 2, timeoutMs: 45000 });
+      const res = await this.gotoTarget(lm, { range: 2, timeoutMs: 45000 }, myToken);
       return res.ok
         ? { ok: true, to: res.to, message: `已经到达地标「${lm.name}」(${lm.x}, ${lm.y}, ${lm.z})！` }
         : { ok: false, reason: res.reason, error: `前往地标「${lm.name}」受阻：${res.hint || res.reason}` };
     } finally {
-      this.mode = 'idle';
+      if (this.taskToken === myToken) this.mode = 'idle';
     }
   },
 };

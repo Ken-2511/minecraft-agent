@@ -194,31 +194,32 @@ module.exports = {
 
     await sleep(150);
     const after = this.bot.blockAt(block.position);
+    if (!after) return false; // Unloaded chunk must NOT count as confirmed break
     return isAirLike(after) || after.type !== block.type;
   },
 
-  async collectNearbyDrops(radius = 6) {
+  async collectNearbyDrops(radius = 6, token = undefined) {
     const before = snapshotInventory(this.bot);
     const lim = Math.max(1, Math.min(12, Number(radius) || 6));
     for (let i = 0; i < 4; i++) {
-      if (this.cancelled) break;
+      if (this.isCancelled(token)) break;
       const drop = this.bot.nearestEntity(
         (e) => e.name === 'item' && e.position.distanceTo(this.bot.entity.position) <= lim
       );
       if (!drop) break;
       try {
-        await this.gotoGoal(new goals.GoalNear(drop.position.x, drop.position.y, drop.position.z, 0.8), 3500);
+        await this.gotoGoal(new goals.GoalNear(drop.position.x, drop.position.y, drop.position.z, 0.8), 3500, token);
         await sleep(220);
       } catch {
         break;
       }
     }
     const { produced } = diffInventory(before, snapshotInventory(this.bot));
-    return { ok: Object.keys(produced).length > 0, got: produced };
+    return { ok: true, got: produced };
   },
 
   // Unified v2 dig: structured return, lava & under-feet safety, proper-tool guard, auto-collect
-  async digPos(posInput, opts = {}) {
+  async digPos(posInput, opts = {}, token = undefined) {
     checkUnknownOpts(opts, ['collect', 'force', 'noMove'], 'api.dig');
     const p = normPos(posInput, { label: 'pos' });
     const target = new Vec3(p.x, p.y, p.z);
@@ -310,9 +311,9 @@ module.exports = {
       return { ok: false, reason: 'not_confirmed', was: wasName, after: afterName, hint: '服务器未确认方块破坏（可能被弹回或视角受阻）' };
     }
 
-    if (collect && !this.cancelled) {
+    if (collect && !this.isCancelled(token)) {
       await sleep(120);
-      await this.collectNearbyDrops(4);
+      await this.collectNearbyDrops(4, token);
     }
     const { produced } = diffInventory(beforeInv, snapshotInventory(this.bot));
     return { ok: true, was: wasName, after: afterName, got: produced };
@@ -445,8 +446,8 @@ module.exports = {
   },
 
   // Unified v2 place: supports blocks, signs (+text), liquids (water_bucket/lava_bucket), and crops (seeds)
-  async placePos(posInput, itemId, opts = {}) {
-    checkUnknownOpts(opts, ['against', 'facing', 'text', 'back', 'standing', 'noMove'], 'api.place');
+  async placePos(posInput, itemId, opts = {}, token = undefined) {
+    checkUnknownOpts(opts, ['against', 'text', 'back', 'standing', 'noMove'], 'api.place');
     if (!itemId || typeof itemId !== 'string') {
       throw new Error('api.place(pos, item, opts?) 必须提供有效的 item 物品 ID，如 api.place(pos, "oak_planks")');
     }
@@ -491,7 +492,7 @@ module.exports = {
       } catch {}
       await sleep(140);
       const afterName = this.bot.blockAt(targetPos)?.name || 'air';
-      const ok = afterName === SEED_TO_CROP[mat.name] || !isAirLike(this.bot.blockAt(targetPos));
+      const ok = afterName === SEED_TO_CROP[mat.name];
       return ok
         ? { ok: true, placed: afterName, before: beforeName, after: afterName }
         : { ok: false, reason: 'not_confirmed', before: beforeName, after: afterName, hint: '播种未生效，请检查光线或站位' };
@@ -563,16 +564,6 @@ module.exports = {
       return { ok: false, reason: 'player_in_way', before: beforeName, after: beforeName, hint: '自己站在目标格里，请退开一格' };
     }
 
-    // Optional facing hint: rotate yaw before placing directional blocks
-    if (opts?.facing) {
-      const yawMap = { south: 0, west: Math.PI / 2, north: Math.PI, east: -Math.PI / 2 };
-      const desiredYaw = yawMap[String(opts.facing).toLowerCase()];
-      if (desiredYaw !== undefined) {
-        await this.bot.look(desiredYaw, 0, true);
-        await sleep(60);
-      }
-    }
-
     try {
       await this.bot.equip(mat, 'hand');
       await sleep(70);
@@ -602,9 +593,21 @@ module.exports = {
       await sleep(150);
       const afterBlock = this.bot.blockAt(targetPos);
       const afterName = afterBlock?.name || 'unknown';
-      const confirmed = Boolean(afterBlock && !REPLACEABLE.has(afterBlock.name));
+      const matchesPlaced = (itemName, blockName) => {
+        if (!blockName || REPLACEABLE.has(blockName)) return false;
+        if (blockName === itemName) return true;
+        // Handle wall-mounted variants (torch -> wall_torch, oak_sign -> oak_wall_sign, redstone_torch -> redstone_wall_torch)
+        if (blockName === `wall_${itemName}`) return true;
+        if (itemName.endsWith('_sign') && blockName === itemName.replace(/_sign$/, '_wall_sign')) return true;
+        if (itemName.endsWith('_torch') && blockName === itemName.replace(/_torch$/, '_wall_torch')) return true;
+        if (itemName.endsWith('_banner') && blockName === itemName.replace(/_banner$/, '_wall_banner')) return true;
+        if (itemName === 'redstone' && blockName === 'redstone_wire') return true;
+        if (itemName === 'string' && blockName === 'tripwire') return true;
+        return false;
+      };
+      const confirmed = Boolean(afterBlock && matchesPlaced(mat.name, afterName));
       if (!confirmed) {
-        return { ok: false, reason: 'not_confirmed', item: mat.name, before: beforeName, after: afterName, hint: '服务器未确认放置（可能受保护、实体挡住或距离不够）' };
+        return { ok: false, reason: 'not_confirmed', item: mat.name, before: beforeName, after: afterName, hint: '服务器未确认放置目标方块（可能受保护、实体挡住或放错了方块）' };
       }
       let signTextRes = null;
       if (opts?.text !== undefined && afterName.includes('sign')) {
@@ -962,12 +965,24 @@ module.exports = {
     } finally {
       if (openedTable && win) {
         try { await bot.closeWindow(win); } catch {}
+      } else if (!openedTable && win) {
+        // Return any stranded items from 2x2 player craft grid (slots 1..4) back to inventory on failure
+        try {
+          if (win.selectedItem) await bot.putSelectedItemRange(win.inventoryStart, win.inventoryEnd, win, null);
+          for (let s = 1; s <= 4; s++) {
+            if (win.slots[s]) {
+              await bot.clickWindow(s, 0, 0);
+              await sleep(30);
+              if (win.selectedItem) await bot.putSelectedItemRange(win.inventoryStart, win.inventoryEnd, win, null);
+            }
+          }
+        } catch {}
       }
     }
   },
 
   // Unified v2 craft: count = desired OUTPUT quantity (not recipe runs), returns missing materials on failure
-  async craftItem(itemQuery, desiredCount = 1) {
+  async craftItem(itemQuery, desiredCount = 1, token = undefined) {
     const wantedCount = Math.max(1, Math.min(256, Math.floor(Number(desiredCount) || 1)));
     const { ids: candidateNames, unknown } = expandIds(itemQuery, this.mcData, 'item');
     if (candidateNames.length === 0) {
@@ -1011,10 +1026,14 @@ module.exports = {
       let recipes = this.bot.recipesFor(itemDef.id, null, 1, null);
       let useTable = null;
       if (!recipes || recipes.length === 0) {
-        const tbl = await ensureTablePlaced();
-        if (tbl) {
-          recipes = this.bot.recipesFor(itemDef.id, null, 1, tbl);
-          useTable = tbl;
+        // Only auto-place a crafting_table if we actually have enough ingredients for at least 1 craft
+        const tableRecipes = this.bot.recipesFor(itemDef.id, null, 1, true);
+        if (tableRecipes && tableRecipes.length > 0) {
+          const tbl = await ensureTablePlaced();
+          if (tbl) {
+            recipes = this.bot.recipesFor(itemDef.id, null, 1, tbl);
+            useTable = tbl;
+          }
         }
       }
       if (!recipes || recipes.length === 0) continue;
@@ -1029,11 +1048,11 @@ module.exports = {
 
       try {
         if (useTable) {
-          await this.gotoGoal(new goals.GoalNear(useTable.position.x, useTable.position.y, useTable.position.z, 3), 12000);
+          await this.gotoGoal(new goals.GoalNear(useTable.position.x, useTable.position.y, useTable.position.z, 3), 12000, token);
         }
 
         for (let i = 0; i < runsNeeded; i++) {
-          if (this.cancelled) {
+          if (this.isCancelled(token)) {
             stopReason = 'cancelled';
             break;
           }

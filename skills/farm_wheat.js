@@ -24,12 +24,12 @@ if (doHarvest) {
 }
 
 const waters = api.findBlocks('water', { radius, max: 8, where: { source: true } });
-if (waters.length === 0) return { error: '附近未找到静态水源' };
+if (waters.length === 0) return { ok: false, error: '附近未找到静态水源' };
 const water = waters[0];
 
 const inv = api.self()?.inv || {};
 const hoe = ['netherite_hoe', 'diamond_hoe', 'iron_hoe', 'stone_hoe', 'golden_hoe', 'wooden_hoe'].find((h) => (inv[h] || 0) > 0);
-if (!hoe) return { center: water, error: '背包缺少锄头' };
+if (!hoe) return { ok: false, center: water, error: '背包缺少锄头' };
 
 await api.goto({ x: water.x, y: water.y + 1, z: water.z }, { range: 2 });
 

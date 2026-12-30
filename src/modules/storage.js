@@ -68,6 +68,12 @@ function normalizeItemMap(spec, mcData, label) {
   return out;
 }
 
+function formatPublicSlot(dest) {
+  if (dest === 'off-hand') return 'offhand';
+  if (dest === 'torso') return 'chest';
+  return dest;
+}
+
 module.exports = {
   async equipItem(itemQuery, slotArg = 'auto') {
     const normSlot = SLOT_ALIASES[String(slotArg || 'auto').trim().toLowerCase()];
@@ -80,7 +86,7 @@ module.exports = {
       await this.bot.unequip(dest).catch(() => {});
       await sleep(80);
       const cur = getSlotItem(this.bot, dest);
-      return { ok: !cur, slot: dest, item: cur?.name || null };
+      return { ok: !cur, slot: formatPublicSlot(dest), item: cur?.name || null };
     }
 
     const { ids, unknown } = expandIds(itemQuery, this.mcData, 'item');
@@ -100,10 +106,10 @@ module.exports = {
       const cur = getSlotItem(this.bot, dest);
       const ok = Boolean(cur && cur.name === it.name);
       return ok
-        ? { ok: true, slot: dest, item: cur.name }
-        : { ok: false, reason: 'not_equipped', slot: dest, item: cur?.name || null, hint: `装备 ${it.name} 到 ${dest} 未生效` };
+        ? { ok: true, slot: formatPublicSlot(dest), item: cur.name }
+        : { ok: false, reason: 'not_equipped', slot: formatPublicSlot(dest), item: cur?.name || null, hint: `装备 ${it.name} 到 ${formatPublicSlot(dest)} 未生效` };
     } catch (e) {
-      return { ok: false, reason: 'equip_failed', slot: dest, hint: String(e?.message || e) };
+      return { ok: false, reason: 'equip_failed', slot: formatPublicSlot(dest), hint: String(e?.message || e) };
     }
   },
 
@@ -265,46 +271,55 @@ module.exports = {
       let inputItemType = null;
       if (spec?.input) {
         const list = normalizeItemMap(spec.input, this.mcData, 'input');
-        const req = list[0];
-        if (req) {
-          const it = this.bot.inventory.items().find((i) => i.name === req.id);
-          if (!it) {
-            return { ok: false, reason: 'missing_item', at: p, item: req.id, hint: `背包里没有原料 ${req.id}` };
-          }
-          const q = Math.min(it.count, req.count);
-          await furnace.putInput(it.type, it.metadata, q);
-          addedInputCount = q;
-          inputItemType = it.type;
-          await sleep(120);
+        const matched = list.find((req) => this.bot.inventory.items().some((i) => i.name === req.id));
+        if (!matched) {
+          const wantedNames = list.map((r) => r.id).join('/') || String(spec.input);
+          return { ok: false, reason: 'missing_item', at: p, item: list[0]?.id, hint: `背包里没有原料 ${wantedNames}` };
         }
+        const it = this.bot.inventory.items().find((i) => i.name === matched.id);
+        const q = Math.min(it.count, matched.count);
+        await furnace.putInput(it.type, it.metadata, q);
+        addedInputCount = q;
+        inputItemType = it.type;
+        await sleep(120);
       }
 
       if (spec?.fuel !== undefined && spec?.fuel !== false && spec?.fuel !== null) {
         const totalItemsToBurn = (furnace.inputItem()?.count || 0) || addedInputCount || 1;
         if (spec.fuel === 'auto' || spec.fuel === true) {
-          if (!furnace.fuelItem() && !(furnace.fuel > 0)) {
+          const curFuel = furnace.fuelItem();
+          const curCap = (curFuel ? curFuel.count * (FUEL_CAPACITY[curFuel.name] || 1) : 0) + (furnace.fuel > 0 ? 1 : 0);
+          const deficit = Math.max(0, totalItemsToBurn - curCap);
+          if (deficit > 0) {
             let fuelItem = null;
-            for (const fname of FUEL_PRIORITY) {
-              fuelItem = this.bot.inventory.items().find((i) => i.name === fname && i.type !== inputItemType);
-              if (fuelItem) break;
+            if (curFuel) {
+              fuelItem = this.bot.inventory.items().find((i) => i.name === curFuel.name && i.type !== inputItemType);
             }
-            if (!fuelItem) {
+            if (!fuelItem && !curFuel) {
+              for (const fname of FUEL_PRIORITY) {
+                fuelItem = this.bot.inventory.items().find((i) => i.name === fname && i.type !== inputItemType);
+                if (fuelItem) break;
+              }
+            }
+            if (!fuelItem && curCap <= 0) {
               return { ok: false, reason: 'missing_item', at: p, item: 'coal', hint: '背包里没有可用燃料（煤/木炭/木板/木棍）' };
             }
-            const cap = FUEL_CAPACITY[fuelItem.name] || 1;
-            const needFuel = Math.min(fuelItem.count, Math.max(1, Math.ceil(totalItemsToBurn / cap)));
-            await furnace.putFuel(fuelItem.type, fuelItem.metadata, needFuel);
-            await sleep(120);
+            if (fuelItem) {
+              const cap = FUEL_CAPACITY[fuelItem.name] || 1;
+              const needFuel = Math.min(fuelItem.count, Math.max(1, Math.ceil(deficit / cap)));
+              await furnace.putFuel(fuelItem.type, fuelItem.metadata, needFuel);
+              await sleep(120);
+            }
           }
         } else {
           const list = normalizeItemMap(spec.fuel, this.mcData, 'fuel');
-          const req = list[0];
-          if (req) {
-            const fit = this.bot.inventory.items().find((i) => i.name === req.id);
-            if (!fit) return { ok: false, reason: 'missing_item', at: p, item: req.id, hint: `背包里没有燃料 ${req.id}` };
-            await furnace.putFuel(fit.type, fit.metadata, Math.min(fit.count, req.count));
-            await sleep(120);
+          const matched = list.find((req) => this.bot.inventory.items().some((i) => i.name === req.id));
+          if (!matched) {
+            return { ok: false, reason: 'missing_item', at: p, item: list[0]?.id, hint: `背包里没有燃料 ${list.map((r) => r.id).join('/')}` };
           }
+          const fit = this.bot.inventory.items().find((i) => i.name === matched.id);
+          await furnace.putFuel(fit.type, fit.metadata, Math.min(fit.count, matched.count));
+          await sleep(120);
         }
       }
 

@@ -42,6 +42,8 @@ let lastOwnerEngageAt = 0;
 const ACTIVE_WINDOW_MS = 180000;
 let lastOtherReplyAt = 0;
 const recentPublicChat = [];
+let activeSwarm = null;
+let signalsBound = false;
 
 function recordPublicChat(username, text) {
   recentPublicChat.push(`${username}: ${text.slice(0, 80)}`);
@@ -67,7 +69,6 @@ function startBot() {
   let sandbox = null;
   let swarm = null;
   let brain = null;
-  let foodInterval = null;
 
   bot.once('spawn', () => {
     const mcData = minecraftData(bot.version);
@@ -117,6 +118,7 @@ function startBot() {
         persistHistory: false,
       }),
     });
+    activeSwarm = swarm;
 
     brain = new AgentBrain({
       ...baseBrainConfig,
@@ -169,11 +171,6 @@ function startBot() {
         chatSafe(bot, `嗨 ${CONFIG.owner}！猫猫 ${CONFIG.username} 上线啦~ 直接喊“猫猫”跟我聊或派活，发 !help 看管理指令！`);
       }, 1000);
     }
-
-    foodInterval = setInterval(async () => {
-      if (!controller) return;
-      await controller.tryAutoEat().catch(() => {});
-    }, 5000);
   });
 
   bot.on('chat', async (username, message) => {
@@ -329,18 +326,28 @@ function startBot() {
   bot.on('kicked', (reason) => console.warn('[Bot] Kicked:', reason));
   bot.on('error', (err) => console.error('[Bot] Error:', err?.message || err));
   bot.on('end', (reason) => {
-    if (foodInterval) clearInterval(foodInterval);
+    // Stop old brain cleanly before reconnect so two brains never run concurrently or race on history.json
+    if (brain) {
+      brain.saveHistory();
+      brain.persistHistory = false;
+      brain.markStopped();
+    }
+    if (controller) controller.cancelCurrentTask();
     if (swarm) swarm.dismiss('all');
+    if (activeSwarm === swarm) activeSwarm = null;
     console.log(`[Bot] Disconnected (${reason}). Reconnecting in 5s...`);
     setTimeout(startBot, 5000);
   });
 
-  const cleanupOnExit = () => {
-    try { swarm?.dismiss('all'); } catch {}
-    process.exit(0);
-  };
-  process.once('SIGINT', cleanupOnExit);
-  process.once('SIGTERM', cleanupOnExit);
+  if (!signalsBound) {
+    signalsBound = true;
+    const cleanupOnExit = () => {
+      try { activeSwarm?.dismiss('all'); } catch {}
+      process.exit(0);
+    };
+    process.once('SIGINT', cleanupOnExit);
+    process.once('SIGTERM', cleanupOnExit);
+  }
 }
 
 startBot();
