@@ -27,3 +27,9 @@ logs/
 jars/
 plugins/
 saves.json
+
+# Exam arena runtime (throwaway test server)
+arena/.server/
+
+# Cats at home (sandboxed runtime state)
+maomao/.run/

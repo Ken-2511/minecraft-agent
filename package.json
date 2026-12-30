@@ -4,7 +4,9 @@
   "description": "Lightweight Mineflayer + CodeAct AI companion agent for Minecraft",
   "main": "src/bot.js",
   "scripts": {
-    "start": "node src/bot.js"
+    "start": "node src/bot.js",
+    "test": "node --test test/*.test.js",
+    "arena": "node arena/run.js"
   },
   "keywords": [],
   "author": "",

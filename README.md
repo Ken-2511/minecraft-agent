@@ -69,6 +69,20 @@ cp .env.example .env
 node src/bot.js
 ```
 
+## 考场（基础动作自动测试）
+
+`arena/` 会临时开一个独立的平坦测试服，让考生猫用真实的内核、沙箱和技能做题，由服务器判分。不调用大模型，不碰正式服存档。
+
+```bash
+npm run arena                   # 考全部题目
+npm run arena -- gate harvest   # 只考指定题目
+ARENA_BIND=<本机局域网IP> npm run arena -- --watch   # 观看模式：等主人进服后开考，考完不关服
+```
+
+- 需要本机有同版本 Paper 服务器（默认 `/srv/minecraft-server`，可用 `ARENA_SOURCE_SERVER` 指定）和 `viaproxy/`。
+- 考场默认只监听本机。在同一局域网观看时用 `ARENA_BIND` 指定局域网 IP，再用 Minecraft 连 `<该IP>:25566`；只有白名单里的主人能进。
+- 新题加在 `arena/exams.js`：摆场景、做题、让服务器判分。
+
 ## 游戏内快捷指令
 
 - `!help`：查看全部快捷指令
