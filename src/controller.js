@@ -2,15 +2,17 @@ const fs = require('fs');
 const path = require('path');
 const { Vec3 } = require('vec3');
 const { Movements } = require('mineflayer-pathfinder');
-const { HOSTILE_MOBS, PASSIVE_MOBS, isOpenPortalBlock } = require('./utils');
+const { HOSTILE_MOBS, PASSIVE_MOBS, isOpenPortalBlock, isClosedHandDoor, isIrrigationWater } = require('./utils');
 const navigation = require('./modules/navigation');
 const interaction = require('./modules/interaction');
 const storage = require('./modules/storage');
 const combat = require('./modules/combat');
+const hands = require('./modules/hands');
 
 function computeOpenPortalCenter(block, bx, by, bz) {
   let ox = 0.5;
   let oz = 0.5;
+  if (isClosedHandDoor(block)) return { x: bx + ox, y: by, z: bz + oz };
   const shapes = Array.isArray(block?.shapes) ? block.shapes : [];
   if (shapes.length > 0) {
     const s = shapes[0]; // [minX, minY, minZ, maxX, maxY, maxZ]
@@ -59,17 +61,34 @@ class BotController {
       defaultMove.blocksToAvoid.add(mcData.blocksByName.lily_pad.id);
     }
 
-    // Treat already-open doors and fence gates as passable
+    // Open doors and gates are passable; closed ones too while gotoGoal is walking, because it opens them on the way
+    this.walkThroughDoors = false;
+    this.stuckDoors = new Set(); // doors that refused to open during the current walk
+    const isPassableDoor = (b) => isOpenPortalBlock(b)
+      || (this.walkThroughDoors && isClosedHandDoor(b) && !this.stuckDoors.has(`${b.position.x},${b.position.y},${b.position.z}`));
+    defaultMove.exclusionAreasStep.push((b) => (isClosedHandDoor(b) ? 2 : 0)); // slight detour beats opening a door
     const origGetBlock = defaultMove.getBlock.bind(defaultMove);
     defaultMove.getBlock = (pos, dx, dy, dz) => {
       const b = origGetBlock(pos, dx, dy, dz);
-      if (isOpenPortalBlock(b)) {
+      if (isPassableDoor(b)) {
         b.safe = !defaultMove.blocksToAvoid.has(b.type);
         b.physical = false;
         b.height = (pos ? pos.y : 0) + dy;
       }
       return b;
     };
+
+    // Landing from a jump turns farmland back into dirt: never leap onto or off it, and stay out of irrigation holes
+    // (the only way out of one is to jump)
+    const isFarmland = (x, y, z) => bot.blockAt(new Vec3(x, y, z), false)?.name === 'farmland';
+    const origParkour = defaultMove.getMoveParkourForward.bind(defaultMove);
+    defaultMove.getMoveParkourForward = (node, dir, neighbors) => {
+      if (isFarmland(node.x, node.y - 1, node.z)) return;
+      const found = [];
+      origParkour(node, dir, found);
+      neighbors.push(...found.filter((n) => !isFarmland(n.x, n.y - 1, n.z)));
+    };
+    defaultMove.exclusionAreasStep.push((b) => (b.name === 'water' && isIrrigationWater(bot, b.position) ? 30 : 0));
 
     // Fix mineflayer-pathfinder postProcessPath() shifting open-door waypoints +1 onto y+1
     const fixOpenDoorWaypoints = (nodes) => {
@@ -81,12 +100,12 @@ class BotController {
         const bz = Math.floor(node.z);
         const atCur = bot.blockAt(new Vec3(bx, by, bz));
         const below = bot.blockAt(new Vec3(bx, by - 1, bz));
-        if (isOpenPortalBlock(below)) {
+        if (isPassableDoor(below)) {
           const center = computeOpenPortalCenter(below, bx, by - 1, bz);
           node.x = center.x;
           node.y = center.y;
           node.z = center.z;
-        } else if (isOpenPortalBlock(atCur)) {
+        } else if (isPassableDoor(atCur)) {
           const center = computeOpenPortalCenter(atCur, bx, by, bz);
           node.x = center.x;
           node.y = center.y;
@@ -335,6 +354,6 @@ class BotController {
   }
 }
 
-Object.assign(BotController.prototype, navigation, interaction, storage, combat);
+Object.assign(BotController.prototype, navigation, interaction, storage, combat, hands);
 
 module.exports = { BotController, chatSafe, HOSTILE_MOBS };

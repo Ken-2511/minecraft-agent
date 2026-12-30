@@ -256,8 +256,8 @@ class AgentBrain {
     }
   }
 
-  waitInterruptible(ms, controller, myTurn) {
-    if (controller?.cancelled || this.turnToken !== myTurn) {
+  waitInterruptible(ms, myTurn) {
+    if (this.turnToken !== myTurn) {
       return Promise.resolve({ wokeBy: 'stopped', sleptMs: 0 });
     }
     if (this.pendingMessages.length > 0) {
@@ -585,7 +585,7 @@ class AgentBrain {
         const requestedSeconds = Math.max(1, Math.min(MAX_SLEEP_SECONDS, Math.round(Number(args.seconds) || 60)));
         const reason = String(args.reason || '').trim();
         console.log(`[${this.botName} Sleep] ${requestedSeconds}s${reason ? ` (${reason})` : ''}`);
-        const w = await this.waitInterruptible(requestedSeconds * 1000, controller, meta.myTurn);
+        const w = await this.waitInterruptible(requestedSeconds * 1000, meta.myTurn);
         const st = typeof controller.getStatus === 'function' ? controller.getStatus() : null;
         return {
           ok: true,
@@ -652,11 +652,13 @@ class AgentBrain {
     };
 
     let consecutiveIdleWakes = 0;
-    for (let step = 0; ; step++) {
-      if ((controller.cancelled || this.turnToken !== myTurn) && step > 0) return;
+    // Only turnToken (bumped by markStopped / a new turn) ends this loop. controller.cancelled merely means the
+    // current world action was aborted (script timeout, death, quick stop): the model must still see that result.
+    while (true) {
+      if (this.turnToken !== myTurn) return;
 
       const assistantMsg = await this.callOpenRouter([systemMsg, ...this.history]);
-      if (controller.cancelled || this.turnToken !== myTurn) return;
+      if (this.turnToken !== myTurn) return;
       const toolCalls = Array.isArray(assistantMsg.tool_calls) ? assistantMsg.tool_calls : [];
 
       if (toolCalls.length > 0) {
@@ -667,7 +669,7 @@ class AgentBrain {
         const assistantToolMsg = { role: 'assistant', content: assistantMsg.content || '', tool_calls: toolCalls };
         const toolResults = [];
         for (const call of toolCalls) {
-          if (controller.cancelled || this.turnToken !== myTurn) {
+          if (this.turnToken !== myTurn) {
             toolResults.push({
               role: 'tool',
               tool_call_id: call.id,
@@ -706,11 +708,11 @@ class AgentBrain {
           return;
         }
 
-        if (controller.cancelled || this.turnToken !== myTurn) return;
+        if (this.turnToken !== myTurn) return;
 
         await this._maybeCompact(true);
 
-        if (this.pendingMessages.length > 0 && !controller.cancelled && this.turnToken === myTurn) {
+        if (this.pendingMessages.length > 0 && this.turnToken === myTurn) {
           const queued = this.pendingMessages.splice(0);
           this.history.push({ role: 'user', content: `[中途新消息] ${queued.join(' | ')}` });
           this.saveHistory();
@@ -733,8 +735,8 @@ class AgentBrain {
         : consecutiveIdleWakes === 3
           ? Math.max(this.autoWakeMs, 30000)
           : Math.max(this.autoWakeMs, 120000);
-      const waitRes = await this.waitInterruptible(wakeDelayMs, controller, myTurn);
-      if (waitRes.wokeBy === 'stopped' || controller.cancelled || this.turnToken !== myTurn) {
+      const waitRes = await this.waitInterruptible(wakeDelayMs, myTurn);
+      if (waitRes.wokeBy === 'stopped' || this.turnToken !== myTurn) {
         if (!this.isWorker && onDone) onDone(finalText);
         return;
       }

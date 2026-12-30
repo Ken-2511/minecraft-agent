@@ -9,6 +9,7 @@ const {
   packBlock,
   snapshotInventory,
   diffInventory,
+  isIrrigationWater,
 } = require('../utils');
 
 const REPLACEABLE = new Set([
@@ -208,7 +209,10 @@ module.exports = {
       );
       if (!drop) break;
       try {
-        await this.gotoGoal(new goals.GoalNear(drop.position.x, drop.position.y, drop.position.z, 0.8), 3500, token);
+        // Drops floating in a field's water hole are within reach from the farmland beside it
+        const cell = drop.position.floored();
+        const inHole = isIrrigationWater(this.bot, cell) || isIrrigationWater(this.bot, cell.offset(0, -1, 0));
+        await this.gotoGoal(new goals.GoalNear(drop.position.x, drop.position.y, drop.position.z, inHole ? 1.5 : 0.8), 3500, token);
         await sleep(220);
       } catch {
         break;
@@ -258,22 +262,20 @@ module.exports = {
     // Move within reach if needed
     const center = target.offset(0.5, 0.5, 0.5);
     const eyeDist = this.getEyePos().distanceTo(center);
+    let walkError = null;
     if (!noMove && eyeDist > 4.2) {
       const botY = Math.floor(this.bot.entity.position.y);
       const horizDist = Math.hypot(this.bot.entity.position.x - center.x, this.bot.entity.position.z - center.z);
-      try {
-        if (target.y >= botY + 2 && horizDist > 1.6) {
-          await this.gotoGoal(new goals.GoalXZ(target.x, target.z), 10000);
-        } else {
-          await this.gotoGoal(new goals.GoalNear(target.x, target.y, target.z, 2.5), 10000);
-        }
-      } catch {}
+      const goal = target.y >= botY + 2 && horizDist > 1.6
+        ? new goals.GoalXZ(target.x, target.z)
+        : new goals.GoalNear(target.x, target.y, target.z, 2.5);
+      walkError = await this.approach(goal, 10000, token);
     }
 
     b = this.bot.blockAt(target);
     if (!b || isAirLike(b)) return { ok: true, was: 'air', after: 'air', got: {} };
     if (this.getEyePos().distanceTo(center) > 4.8) {
-      return { ok: false, reason: 'out_of_reach', was: b.name, hint: '距离太远够不到，请先靠近或清理障碍' };
+      return { ok: false, reason: 'out_of_reach', hint: '距离太远够不到，请先靠近或清理障碍', ...walkError, was: b.name };
     }
 
     // Equip best harvest tool & check harvestability
@@ -478,7 +480,8 @@ module.exports = {
         return { ok: false, reason: 'wrong_block', below: soil?.name || 'air', hint: '种子必须种在 farmland 正上方那一格' };
       }
       if (!opts?.noMove && this.getEyePos().distanceTo(targetPos.offset(0.5, 0, 0.5)) > 4.2) {
-        await this.gotoGoal(new goals.GoalNear(targetPos.x, targetPos.y, targetPos.z, 2.5), 8000).catch(() => {});
+        const walkError = await this.approach(new goals.GoalNear(targetPos.x, targetPos.y, targetPos.z, 2.5), 8000, token);
+        if (walkError) return { ok: false, ...walkError, before: beforeName };
       }
       await this.bot.equip(mat, 'hand');
       await sleep(60);
@@ -536,22 +539,18 @@ module.exports = {
     const center = targetPos.offset(0.5, 0.5, 0.5);
     const feetDist = this.bot.entity.position.distanceTo(targetPos);
     const eyeDist = this.getEyePos().distanceTo(center);
+    let walkError = null;
     if (!opts?.noMove && (eyeDist > 4.3 || feetDist < 1.35)) {
       const stand = this.findSafeStandNear(targetPos, 1.5, 4.0);
-      if (stand) {
-        try {
-          await this.gotoGoal(new goals.GoalNear(stand.x, stand.y, stand.z, 0.8), 6500);
-        } catch {}
-      } else {
-        try {
-          await this.gotoGoal(new goals.GoalNear(targetPos.x, targetPos.y, targetPos.z, 2.5), 6500);
-        } catch {}
-      }
+      const goal = stand
+        ? new goals.GoalNear(stand.x, stand.y, stand.z, 0.8)
+        : new goals.GoalNear(targetPos.x, targetPos.y, targetPos.z, 2.5);
+      walkError = await this.approach(goal, 6500, token);
     }
 
     const curEyeDist = this.getEyePos().distanceTo(center);
     if (curEyeDist > 4.6) {
-      return { ok: false, reason: 'out_of_reach', distance: Number(curEyeDist.toFixed(2)), before: beforeName, after: beforeName, hint: '距离目标太远，请先走近' };
+      return { ok: false, reason: 'out_of_reach', hint: '距离目标太远，请先走近', ...walkError, distance: Number(curEyeDist.toFixed(2)), before: beforeName, after: beforeName };
     }
 
     const bp = this.bot.entity.position;
@@ -653,7 +652,7 @@ module.exports = {
   },
 
   // Unified v2 useBlock: doors/gates/levers/hoes/beds/signs/bucket-scooping — NEVER falls back to placeBlock!
-  async useBlockPos(posInput, opts = {}) {
+  async useBlockPos(posInput, opts = {}, token = undefined) {
     checkUnknownOpts(opts, ['item', 'text', 'back', 'noMove'], 'api.useBlock');
     const p = normPos(posInput, { label: 'pos' });
     const target = new Vec3(p.x, p.y, p.z);
@@ -707,7 +706,8 @@ module.exports = {
       if (!bucket) return { ok: false, reason: 'missing_item', item: 'bucket', hint: '背包里没有空铁桶 bucket' };
 
       if (!opts?.noMove && this.getEyePos().distanceTo(target.offset(0.5, 0.5, 0.5)) > 3.8) {
-        await this.gotoGoal(new goals.GoalNear(target.x, target.y, target.z, 2.5), 10000).catch(() => {});
+        const walkError = await this.approach(new goals.GoalNear(target.x, target.y, target.z, 2.5), 10000, token);
+        if (walkError) return { ok: false, ...walkError, before: block.name };
       }
       await this.bot.equip(bucket, 'hand');
       await sleep(80);
@@ -738,7 +738,8 @@ module.exports = {
     }
 
     if (!opts?.noMove && this.getEyePos().distanceTo(target.offset(0.5, 0.5, 0.5)) > 4.2) {
-      await this.gotoGoal(new goals.GoalNear(target.x, target.y, target.z, 2.8), 10000).catch(() => {});
+      const walkError = await this.approach(new goals.GoalNear(target.x, target.y, target.z, 2.8), 10000, token);
+      if (walkError && this.getEyePos().distanceTo(target.offset(0.5, 0.5, 0.5)) > 4.8) return { ok: false, ...walkError, before: block.name };
     }
     const fresh = this.bot.blockAt(target);
     if (!fresh) return { ok: false, reason: 'not_loaded' };

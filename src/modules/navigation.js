@@ -2,7 +2,8 @@ const fs = require('fs');
 const path = require('path');
 const { Vec3 } = require('vec3');
 const { goals } = require('mineflayer-pathfinder');
-const { normPos, checkUnknownOpts, isOpenPortalBlock } = require('../utils');
+const { sleep, normPos, checkUnknownOpts, isOpenPortalBlock, isClosedHandDoor } = require('../utils');
+const { isSealedOff } = require('./reachability');
 
 const WAYPOINTS_FILE = path.join(__dirname, '..', '..', 'waypoints.json');
 
@@ -36,70 +37,116 @@ module.exports = {
     return true;
   },
 
-  async gotoGoalOnce(goal, timeoutMs = 20000, token = undefined) {
-    if (this.isCancelled(token)) throw new Error('任务已取消');
-    this.bot.pathfinder.setMovements(this.movements);
+  // One stretch of walking. Resolves 'reached', { door } when a closed door is right ahead, or 'passed' once the
+  // door we opened is behind us; rejects when the goal can't be reached.
+  walkLeg(goal, timeoutMs, token, openedDoor) {
+    if (this.isCancelled(token)) return Promise.reject(new Error('任务已取消'));
+    const bot = this.bot;
+    bot.pathfinder.setMovements(this.movements);
     return new Promise((resolve, reject) => {
       let finished = false;
-      const timer = setTimeout(() => {
-        if (!finished) {
-          finished = true;
-          this.bot.pathfinder.setGoal(null);
-          cleanup();
-          reject(new Error('寻路超时'));
-        }
-      }, timeoutMs);
-
-      const onReached = () => {
-        if (!finished) {
-          finished = true;
-          cleanup();
-          resolve();
-        }
-      };
-      const onPathUpdate = (r) => {
-        if (!finished && this.isCancelled(token)) {
-          finished = true;
-          this.bot.pathfinder.setGoal(null);
-          cleanup();
-          reject(new Error('任务已取消'));
-          return;
-        }
-        if (r.status === 'noPath' && !finished) {
-          finished = true;
-          this.bot.pathfinder.setGoal(null);
-          cleanup();
-          reject(new Error('找不到可行路线'));
-        }
-      };
-      const onStop = () => {
-        if (!finished && this.isCancelled(token)) {
-          finished = true;
-          cleanup();
-          reject(new Error('任务已取消'));
-        }
-      };
-      const onGoalUpdated = (newGoal) => {
-        if (!finished && newGoal === null && this.isCancelled(token)) {
-          finished = true;
-          cleanup();
-          reject(new Error('任务已取消'));
-        }
-      };
-      const cleanup = () => {
+      let probing = false;
+      let path = []; // same array the pathfinder consumes, so path[0] is always the next step
+      const finish = (settle, value, stopWalking = true) => {
+        if (finished) return;
+        finished = true;
         clearTimeout(timer);
-        this.bot.removeListener('goal_reached', onReached);
-        this.bot.removeListener('path_update', onPathUpdate);
-        this.bot.removeListener('path_reset', onStop);
-        this.bot.removeListener('goal_updated', onGoalUpdated);
+        for (const [event, fn] of listeners) bot.removeListener(event, fn);
+        if (stopWalking) bot.pathfinder.setGoal(null);
+        settle(value);
       };
+      const cancelled = () => finish(reject, new Error('任务已取消'));
+      const timer = setTimeout(() => finish(reject, new Error('寻路超时')), timeoutMs);
+      const horizontalDist = (p) => Math.hypot(bot.entity.position.x - p.x - 0.5, bot.entity.position.z - p.z - 0.5);
 
-      this.bot.on('goal_reached', onReached);
-      this.bot.on('path_update', onPathUpdate);
-      this.bot.on('path_reset', onStop);
-      this.bot.on('goal_updated', onGoalUpdated);
-      this.bot.pathfinder.setGoal(goal);
+      const listeners = [
+        ['goal_reached', () => finish(resolve, 'reached', false)],
+        ['path_update', (r) => {
+          if (this.isCancelled(token)) return cancelled();
+          path = r.path || [];
+          if (r.status === 'noPath') return finish(reject, new Error('找不到可行路线'));
+          if (r.status !== 'success' && !probing) {
+            probing = true;
+            isSealedOff(bot, this.movements, goal, () => finished).then((sealed) => {
+              if (sealed) finish(reject, new Error('找不到可行路线'));
+            }, (e) => console.warn('[Nav] reachability probe failed:', e?.message || e));
+          }
+        }],
+        ['path_reset', () => {
+          path = [];
+          if (this.isCancelled(token)) cancelled();
+        }],
+        ['goal_updated', (newGoal) => {
+          if (newGoal === null && this.isCancelled(token)) cancelled();
+        }],
+        ['physicsTick', () => {
+          if (path.length === 0) return;
+          if (openedDoor && horizontalDist(openedDoor) > 1.2
+            && !path.some((n) => Math.floor(n.x) === openedDoor.x && Math.floor(n.z) === openedDoor.z)) {
+            return finish(resolve, 'passed');
+          }
+          for (const n of path.slice(0, 2)) {
+            const cell = new Vec3(Math.floor(n.x), Math.floor(n.y), Math.floor(n.z));
+            if (isClosedHandDoor(bot.blockAt(cell)) && horizontalDist(cell) <= 2.2) return finish(resolve, { door: cell });
+          }
+        }],
+      ];
+      for (const [event, fn] of listeners) bot.on(event, fn);
+      bot.pathfinder.setGoal(goal);
     });
+  },
+
+  // Right-click a door until the world shows the wanted state
+  async setDoorOpen(pos, open) {
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const block = this.bot.blockAt(pos);
+      if (!block || (!isOpenPortalBlock(block) && !isClosedHandDoor(block))) return false; // door is gone
+      if (isOpenPortalBlock(block) === open) return true;
+      await this.bot.lookAt(pos.offset(0.5, 0.5, 0.5), true);
+      await this.bot.activateBlock(block).catch(() => {});
+      for (let i = 0; i < 12; i++) {
+        await sleep(50);
+        if (isOpenPortalBlock(this.bot.blockAt(pos)) === open) return true;
+      }
+    }
+    return false;
+  },
+
+  // Walk to a goal, opening closed doors/gates on the way and closing the ones we opened behind us
+  async gotoGoalOnce(goal, timeoutMs = 20000, token = undefined) {
+    const deadline = Date.now() + timeoutMs;
+    let openedDoor = null;
+    const closeBehind = async () => {
+      const door = openedDoor;
+      openedDoor = null;
+      const p = this.bot.entity?.position;
+      const dist = p ? Math.hypot(p.x - door.x - 0.5, p.z - door.z - 0.5) : Infinity;
+      if (dist < 0.85 || dist > 4) return; // standing in the doorway, or no longer near it
+      if (!(await this.setDoorOpen(door, false))) console.warn(`[Nav] 门 (${door.x},${door.y},${door.z}) 没能关上`);
+    };
+
+    this.walkThroughDoors = true;
+    this.stuckDoors.clear();
+    try {
+      while (true) {
+        const leg = await this.walkLeg(goal, Math.max(500, deadline - Date.now()), token, openedDoor);
+        if (leg === 'reached') return;
+        if (leg === 'passed') {
+          await closeBehind();
+          continue;
+        }
+        if (openedDoor && !openedDoor.equals(leg.door)) await closeBehind();
+        if (await this.setDoorOpen(leg.door, true)) {
+          openedDoor = leg.door;
+        } else {
+          // Both halves, so the pathfinder treats it as a wall from now on
+          for (const dy of [-1, 0, 1]) this.stuckDoors.add(`${leg.door.x},${leg.door.y + dy},${leg.door.z}`);
+        }
+      }
+    } finally {
+      this.walkThroughDoors = false;
+      if (openedDoor) await closeBehind();
+    }
   },
 
   async gotoGoal(goal, timeoutMs = 20000, token = undefined) {
@@ -112,6 +159,24 @@ module.exports = {
         return await this.gotoGoalOnce(goal, timeoutMs, token);
       }
       throw err;
+    }
+  },
+
+  explainWalkError(err, token = undefined) {
+    const msg = String(err?.message || err);
+    if (this.isCancelled(token)) return { reason: 'cancelled', hint: msg };
+    if (msg.includes('路线')) return { reason: 'no_path', hint: '没有能走过去的路：目标被墙/围栏/沟壑隔开，且没有能用手打开的门（关着的木门和栅栏门会自动开）' };
+    if (msg.includes('超时')) return { reason: 'timeout', hint: '走过去时超时了，还没走到' };
+    return { reason: 'move_failed', hint: msg };
+  },
+
+  // Try to get close before an action. Returns null, or why walking failed so the caller can report the real cause.
+  async approach(goal, timeoutMs, token = undefined) {
+    try {
+      await this.gotoGoal(goal, timeoutMs, token);
+      return null;
+    } catch (e) {
+      return this.explainWalkError(e, token);
     }
   },
 
@@ -215,12 +280,9 @@ module.exports = {
         : { ok: false, reason: 'timeout', hint: `未能到达目标（当前距离 ${d} 格）`, from, to, dist: d };
     } catch (e) {
       const to = this.getFlooredPos();
-      const msg = String(e?.message || e);
-      const reason = this.isCancelled(token) ? 'cancelled' : msg.includes('超时') ? 'timeout' : msg.includes('路线') ? 'no_path' : 'move_failed';
       return {
         ok: false,
-        reason,
-        hint: reason === 'no_path' ? '路径被围栏/门/沟壑挡住，请检查门是否打开或换个落脚点' : msg,
+        ...this.explainWalkError(e, token),
         from,
         to,
         dist: distOf(to),

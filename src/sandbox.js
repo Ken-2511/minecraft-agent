@@ -78,7 +78,7 @@ const SANDBOX_API_DOCS = `
   api.recipe(item) -> {item, yields, needs:{id:n}, table:boolean} | null
 
 - 移动与控制（async）:
-  await api.goto(target, {range=2, exact=false, timeoutMs=20000}?) -> {ok, from, to, dist}（target 支持 {x,y,z} / {x,z}水平寻路 / 实体对象 / 'owner'，远距离自动分段）
+  await api.goto(target, {range=2, exact=false, timeoutMs=20000}?) -> {ok, from, to, dist}（target 支持 {x,y,z} / {x,z}水平寻路 / 实体对象 / 'owner'，远距离自动分段；途中关着的木门/栅栏门会自动打开并随手关上，reason='no_path' 表示确实没有路）
   await api.lookAt(target)（自动瞄准目标方块中心或实体中心）
   await api.control(keys, ms=300)（按住 'jump'|'sneak'|'sprint'|'forward'|'back'|'left'|'right' 或数组，最多 5000ms 自动松开）
   await api.pickup(radius=6) -> {ok, got}
@@ -552,7 +552,7 @@ class CodeSandbox {
 
       useBlock: (pos, opts = {}) => {
         const p = normPos(pos, { label: 'pos' });
-        return trackAction('useBlock', [p.x, p.y, p.z], () => controller.useBlockPos(p, opts));
+        return trackAction('useBlock', [p.x, p.y, p.z], () => controller.useBlockPos(p, opts, taskToken));
       },
 
       useItem: (item = '', opts = {}) => trackAction('useItem', null, () => controller.useItemRaw(item, opts)),
@@ -578,6 +578,12 @@ class CodeSandbox {
       },
 
       eat: (item = '') => trackAction('eat', null, () => controller.eatFood(item)),
+
+      // Prototype "player hands" set, deliberately undocumented until it beats the actions above in the arena
+      look: (target, opts = {}) => trackAction('look', null, () => controller.lookAtTarget(target, opts)),
+      leftClick: () => trackAction('leftClick', null, () => controller.leftClick(taskToken)),
+      rightClick: (opts = {}) => trackAction('rightClick', null, () => controller.rightClick(opts)),
+      hold: (item) => trackAction('hold', null, () => controller.equipItem(item, 'hand')),
 
       // --- 4. Runtime & Chat ---
       say: (text) => chatFn(text),

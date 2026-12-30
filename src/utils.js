@@ -201,6 +201,19 @@ function isOpenPortalBlock(block) {
   }
 }
 
+// Doors and gates a player can open by hand (everything except iron)
+function isClosedHandDoor(block) {
+  if (!block?.name || block.name === 'iron_door') return false;
+  const isDoorOrGate = (block.name.endsWith('_door') && !block.name.endsWith('trapdoor')) || block.name.endsWith('_fence_gate');
+  return isDoorOrGate && !isOpenPortalBlock(block);
+}
+
+// Water cell with farmland right beside it at the same level
+function isIrrigationWater(bot, pos) {
+  if (!pos || bot.blockAt(pos, false)?.name !== 'water') return false;
+  return [[1, 0], [-1, 0], [0, 1], [0, -1]].some(([dx, dz]) => bot.blockAt(pos.offset(dx, 0, dz), false)?.name === 'farmland');
+}
+
 function snapshotInventory(bot) {
   const m = {};
   for (const it of bot.inventory.items()) m[it.name] = (m[it.name] || 0) + it.count;
@@ -294,6 +307,8 @@ module.exports = {
   normalizeProps,
   packBlock,
   isOpenPortalBlock,
+  isClosedHandDoor,
+  isIrrigationWater,
   snapshotInventory,
   diffInventory,
   signedInventoryDelta,
