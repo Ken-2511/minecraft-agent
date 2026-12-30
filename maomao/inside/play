@@ -1,0 +1,59 @@
+#!/usr/bin/env node
+// play <脚本.js> [JSON参数] | play -e '<代码>'   选项: -t <秒>
+const net = require('net');
+
+const argv = process.argv.slice(2);
+const request = { timeoutSec: 60, cwd: process.cwd() };
+const rest = [];
+for (let i = 0; i < argv.length; i++) {
+  if (argv[i] === '-t') request.timeoutSec = Number(argv[++i]);
+  else if (argv[i] === '-e') request.code = argv[++i];
+  else rest.push(argv[i]);
+}
+if (request.code === undefined) request.file = rest.shift();
+if ((!request.file && request.code === undefined) || !(request.timeoutSec > 0)) {
+  console.error("用法: play [-t 秒] 脚本.js [JSON参数]\n      play [-t 秒] -e '代码'");
+  process.exit(2);
+}
+if (rest.length) {
+  try {
+    request.args = JSON.parse(rest[0]);
+  } catch (e) {
+    console.error(`参数不是合法的 JSON: ${rest[0]}\n${e.message}`);
+    process.exit(2);
+  }
+}
+if (request.file && !/^(\.|\/)/.test(request.file)) request.file = `./${request.file}`;
+
+let tries = 0;
+(function connect() {
+  const socket = net.connect('/run/maomao/play.sock');
+  let buf = '';
+  let exit = null;
+  let connected = false;
+  socket.on('connect', () => { connected = true; socket.write(`${JSON.stringify(request)}\n`); });
+  socket.on('data', (d) => {
+    buf += d;
+    const lines = buf.split('\n');
+    buf = lines.pop();
+    for (const l of lines) {
+      const m = JSON.parse(l);
+      if (m.out) process.stdout.write(m.out);
+      if (m.exit !== undefined) exit = m.exit;
+    }
+  });
+  for (const s of ['SIGTERM', 'SIGINT']) process.on(s, () => socket.write(`${JSON.stringify({ stop: true })}\n`)); // still print the report
+  socket.on('error', () => {});
+  socket.on('close', () => {
+    if (!connected) {
+      if (++tries > 40) { console.error('bot 不在线'); process.exit(3); }
+      return setTimeout(connect, 500);
+    }
+    if (exit === null) {
+      let why = '';
+      try { why = require('fs').readFileSync('/run/maomao/last-exit', 'utf8'); } catch {}
+      console.log(`bot 进程断开了，正在重新登录。${why}`);
+    }
+    process.exitCode = exit ?? 3;
+  });
+})();
