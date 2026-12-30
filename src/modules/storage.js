@@ -1,277 +1,378 @@
 const { Vec3 } = require('vec3');
 const { goals } = require('mineflayer-pathfinder');
-const { sleep, toIds } = require('../utils');
+const {
+  sleep,
+  FOOD_PRIORITY,
+  FUEL_CAPACITY,
+  FUEL_PRIORITY,
+  expandIds,
+  normPos,
+  checkUnknownOpts,
+  snapshotInventory,
+  diffInventory,
+} = require('../utils');
 
-const FOOD_PRIORITY = [
-  'golden_carrot', 'cooked_beef', 'cooked_porkchop', 'cooked_mutton',
-  'cooked_salmon', 'cooked_chicken', 'cooked_cod', 'bread', 'baked_potato',
-  'cooked_rabbit', 'apple', 'carrot', 'sweet_berries', 'melon_slice',
-  'beef', 'porkchop', 'mutton', 'chicken', 'potato',
-];
+const CHEST_BLOCKS = new Set(['chest', 'trapped_chest', 'barrel']);
+const FURNACE_BLOCKS = new Set(['furnace', 'blast_furnace', 'smoker']);
 
-const FUEL_PRIORITY = [
-  'coal', 'charcoal', 'coal_block', 'blaze_rod',
-  'oak_planks', 'spruce_planks', 'birch_planks', 'jungle_planks', 'acacia_planks', 'dark_oak_planks', 'cherry_planks',
-  'oak_log', 'spruce_log', 'birch_log', 'stick',
-];
+const SLOT_ALIASES = {
+  auto: 'auto',
+  hand: 'hand', main: 'hand', mainhand: 'hand', 'main-hand': 'hand',
+  offhand: 'off-hand', 'off-hand': 'off-hand', off: 'off-hand',
+  head: 'head', helmet: 'head',
+  torso: 'torso', chest: 'torso', chestplate: 'torso', body: 'torso',
+  legs: 'legs', leggings: 'legs',
+  feet: 'feet', boots: 'feet',
+};
 
-const SMELTABLE_PRIORITY = [
-  'raw_iron', 'raw_gold', 'raw_copper', 'iron_ore', 'gold_ore',
-  'beef', 'porkchop', 'mutton', 'chicken', 'cod', 'salmon', 'potato',
-  'cobblestone', 'sand', 'oak_log', 'spruce_log', 'birch_log',
-];
+function inferEquipSlot(itemName) {
+  if (!itemName) return 'hand';
+  if (itemName.endsWith('_helmet') || itemName === 'turtle_helmet' || itemName === 'carved_pumpkin') return 'head';
+  if (itemName.endsWith('_chestplate') || itemName === 'elytra') return 'torso';
+  if (itemName.endsWith('_leggings')) return 'legs';
+  if (itemName.endsWith('_boots')) return 'feet';
+  return 'hand';
+}
+
+function getSlotItem(bot, dest) {
+  if (dest === 'hand') return bot.heldItem || null;
+  const idxMap = { head: 5, torso: 6, legs: 7, feet: 8, 'off-hand': 45 };
+  const idx = idxMap[dest];
+  return idx !== undefined ? (bot.inventory.slots[idx] || null) : null;
+}
+
+function normalizeItemMap(spec, mcData, label) {
+  if (!spec) return [];
+  if (typeof spec === 'string') {
+    const { ids, unknown } = expandIds(spec, mcData, 'item');
+    if (unknown.length && ids.length === 0) throw new Error(`${label} 包含未知物品 ID: ${unknown.join(', ')}`);
+    return ids.map((id) => ({ id, count: Infinity }));
+  }
+  if (typeof spec !== 'object' || Array.isArray(spec)) {
+    throw new Error(`${label} 必须是物品数量映射对象，如 {iron_ingot: 8, cobblestone: 'all'}`);
+  }
+  const out = [];
+  for (const [rawKey, rawVal] of Object.entries(spec)) {
+    const count = rawVal === 'all' ? Infinity : Math.floor(Number(rawVal));
+    if (rawVal !== 'all' && (!Number.isFinite(count) || count <= 0)) {
+      throw new Error(`${label}.${rawKey} 数量必须是正整数或 'all'，收到: ${JSON.stringify(rawVal)}`);
+    }
+    if (rawKey === 'all' || rawKey === '*') {
+      out.push({ id: '*', count });
+      continue;
+    }
+    const { ids, unknown } = expandIds(rawKey, mcData, 'item');
+    if (unknown.length && ids.length === 0) throw new Error(`${label} 包含未知物品 ID: ${unknown.join(', ')}`);
+    for (const id of ids) out.push({ id, count });
+  }
+  return out;
+}
 
 module.exports = {
-  async giveItems(itemQuery = 'all', count = 0, targetPlayer) {
-    const targetName = targetPlayer || this.ownerName;
-    const entity = this.getPlayerEntity(targetName);
-    if (!entity) return { ok: false, error: `找不到玩家 ${targetName}，没法把东西交过去。` };
-
-    const comeRes = await this.comeToPlayer(targetName);
-    if (!comeRes.ok) return comeRes;
-
-    const freshEntity = this.getPlayerEntity(targetName);
-    if (freshEntity) {
-      await this.bot.lookAt(freshEntity.position.offset(0, 1.4, 0), true);
-      await sleep(150);
+  async equipItem(itemQuery, slotArg = 'auto') {
+    const normSlot = SLOT_ALIASES[String(slotArg || 'auto').trim().toLowerCase()];
+    if (!normSlot) {
+      throw new Error(`未知装备槽位 "${slotArg}"（支持 auto / hand / offhand / head / chest / legs / feet）`);
     }
 
-    const q = String(itemQuery || 'all').trim().toLowerCase();
-    const isAll = ['all', ''].includes(q);
-    const wantedNames = isAll ? null : new Set(toIds(itemQuery));
-    const items = this.bot.inventory.items();
-
-    let remaining = Number(count) > 0 ? Number(count) : Infinity;
-    const dropped = [];
-
-    for (const item of items) {
-      if (remaining <= 0) break;
-      if (isAll || wantedNames.has(item.name)) {
-        const dropQty = Math.min(item.count, remaining);
-        try {
-          if (dropQty === item.count) await this.bot.tossStack(item);
-          else await this.bot.toss(item.type, item.metadata, dropQty);
-          dropped.push(`${item.name}x${dropQty}`);
-          remaining -= dropQty;
-          await sleep(120);
-        } catch {}
-      }
+    if (itemQuery === null || itemQuery === '') {
+      const dest = normSlot === 'auto' ? 'hand' : normSlot;
+      await this.bot.unequip(dest).catch(() => {});
+      await sleep(80);
+      const cur = getSlotItem(this.bot, dest);
+      return { ok: !cur, slot: dest, item: cur?.name || null };
     }
 
-    if (dropped.length === 0) return { ok: false, error: `背包里没有找到“${itemQuery}”。` };
-    return { ok: true, message: `已经丢给 ${targetName}：${dropped.join('、')}。` };
+    const { ids, unknown } = expandIds(itemQuery, this.mcData, 'item');
+    if (ids.length === 0) {
+      throw new Error(`未知物品 ID: ${unknown.join(', ') || itemQuery}`);
+    }
+    const wanted = new Set(ids);
+    const it = this.bot.inventory.items().find((i) => wanted.has(i.name));
+    if (!it) {
+      return { ok: false, reason: 'missing_item', item: ids[0], hint: `背包里没有 ${ids.join('/')}` };
+    }
+
+    const dest = normSlot === 'auto' ? inferEquipSlot(it.name) : normSlot;
+    try {
+      await this.bot.equip(it, dest);
+      await sleep(80);
+      const cur = getSlotItem(this.bot, dest);
+      const ok = Boolean(cur && cur.name === it.name);
+      return ok
+        ? { ok: true, slot: dest, item: cur.name }
+        : { ok: false, reason: 'not_equipped', slot: dest, item: cur?.name || null, hint: `装备 ${it.name} 到 ${dest} 未生效` };
+    } catch (e) {
+      return { ok: false, reason: 'equip_failed', slot: dest, hint: String(e?.message || e) };
+    }
   },
 
-  async useChest(action = 'list', itemQuery = 'all', count = 0, opts = {}) {
-    const chestNames = new Set(['chest', 'trapped_chest', 'barrel']);
-    const chestIds = [...chestNames]
-      .map((n) => this.mcData.blocksByName[n]?.id)
-      .filter((id) => id !== undefined);
-
-    let chestBlock = null;
-    if (opts?.at) {
-      const ax = Array.isArray(opts.at) ? opts.at[0] : opts.at.x;
-      const ay = Array.isArray(opts.at) ? opts.at[1] : opts.at.y;
-      const az = Array.isArray(opts.at) ? opts.at[2] : opts.at.z;
-      const pos = new Vec3(Math.floor(ax), Math.floor(ay), Math.floor(az));
-      const b = this.bot.blockAt(pos);
-      if (!b || !chestNames.has(b.name)) {
-        return {
-          ok: false,
-          reason: 'not_a_chest',
-          at: { x: pos.x, y: pos.y, z: pos.z },
-          found: b?.name || 'air',
-          error: `指定坐标 (${pos.x},${pos.y},${pos.z}) 不是箱子或木桶（实际为 ${b?.name || 'air'}）。`,
-        };
-      }
-      chestBlock = b;
-    } else {
-      chestBlock = this.bot.findBlock({ matching: chestIds, maxDistance: 24 });
-      if (!chestBlock) return { ok: false, reason: 'no_chest_nearby', error: '周围 24 格内没有找到箱子或木桶。' };
+  async dropItem(itemQuery, count) {
+    if (!itemQuery) throw new Error('api.drop(item, count) 必须提供 item 和 count（正整数或 "all"）');
+    if (count === undefined || count === null) {
+      throw new Error('api.drop(item, count) 必须明确传 count（正整数或 "all"）');
+    }
+    const isAllQty = count === 'all';
+    const qty = isAllQty ? Infinity : Math.floor(Number(count));
+    if (!isAllQty && (!Number.isFinite(qty) || qty <= 0)) {
+      throw new Error(`api.drop 的 count 必须是正整数或 "all"，收到: ${JSON.stringify(count)}`);
     }
 
-    const chestAt = { x: chestBlock.position.x, y: chestBlock.position.y, z: chestBlock.position.z };
-    this.cancelCurrentTask();
-    this.cancelled = false;
-    this.mode = 'busy';
+    const isAllItems = itemQuery === 'all' || itemQuery === '*';
+    let wanted = null;
+    if (!isAllItems) {
+      const { ids, unknown } = expandIds(itemQuery, this.mcData, 'item');
+      if (ids.length === 0) throw new Error(`未知物品 ID: ${unknown.join(', ') || itemQuery}`);
+      wanted = new Set(ids);
+    }
+
+    const before = snapshotInventory(this.bot);
+    let remaining = qty;
+    for (const item of [...this.bot.inventory.items()]) {
+      if (remaining <= 0) break;
+      if (!isAllItems && !wanted.has(item.name)) continue;
+      const dropQty = Math.min(item.count, remaining);
+      if (dropQty === item.count) await this.bot.tossStack(item);
+      else await this.bot.toss(item.type, item.metadata, dropQty);
+      remaining -= dropQty;
+      await sleep(110);
+    }
+    await sleep(100);
+    const { consumed } = diffInventory(before, snapshotInventory(this.bot));
+    const ok = Object.keys(consumed).length > 0;
+    return ok
+      ? { ok: true, dropped: consumed }
+      : { ok: false, reason: 'missing_item', dropped: {}, hint: `背包里没有找到 ${itemQuery}` };
+  },
+
+  // Declarative v2 chest: api.chest(pos) to inspect, or api.chest(pos, { take?, put? })
+  async chestOp(posInput, spec = null) {
+    const p = normPos(posInput, { label: 'pos' });
+    if (spec != null) checkUnknownOpts(spec, ['take', 'put'], 'api.chest');
+    const target = new Vec3(p.x, p.y, p.z);
+    const chestBlock = this.bot.blockAt(target);
+    if (!chestBlock) return { ok: false, reason: 'not_loaded', at: p, hint: '箱子所在区块未加载' };
+    if (!CHEST_BLOCKS.has(chestBlock.name)) {
+      return { ok: false, reason: 'wrong_block', at: p, found: chestBlock.name, hint: `(${p.x},${p.y},${p.z}) 不是箱子或木桶，实际为 ${chestBlock.name}` };
+    }
+
+    const takeList = spec?.take ? normalizeItemMap(spec.take, this.mcData, 'take') : [];
+    const putList = spec?.put ? normalizeItemMap(spec.put, this.mcData, 'put') : [];
+
     let container = null;
     try {
-      await this.gotoGoal(new goals.GoalNear(chestAt.x, chestAt.y, chestAt.z, 3), 12000);
+      if (this.getEyePos().distanceTo(target.offset(0.5, 0.5, 0.5)) > 4.0) {
+        await this.gotoGoal(new goals.GoalNear(p.x, p.y, p.z, 2.8), 12000);
+      }
       container = await this.bot.openContainer(chestBlock);
-      const act = String(action || 'list').toLowerCase();
+      await sleep(100);
 
-      if (act === 'list') {
-        const summary = {};
-        for (const it of container.containerItems()) summary[it.name] = (summary[it.name] || 0) + it.count;
-        return { ok: true, at: chestAt, items: summary, message: `箱子里有：${Object.entries(summary).map(([k, v]) => `${k}x${v}`).join('、') || '空的'}` };
+      const summarize = () => {
+        const out = {};
+        for (const it of container.containerItems()) out[it.name] = (out[it.name] || 0) + it.count;
+        return out;
+      };
+
+      if (takeList.length === 0 && putList.length === 0) {
+        return { ok: true, at: p, contents: summarize() };
       }
 
-      const q = String(itemQuery || 'all').trim().toLowerCase();
-      const isAll = ['all', ''].includes(q);
-      const wanted = isAll ? null : new Set(toIds(itemQuery));
-      let remaining = Number(count) > 0 ? Number(count) : Infinity;
-      const moved = [];
+      const took = {};
+      const put = {};
+      const short = {};
 
-      if (act === 'take' || act === 'withdraw') {
-        for (const it of container.containerItems()) {
-          if (remaining <= 0) break;
-          if (isAll || wanted.has(it.name)) {
-            const qty = Math.min(it.count, remaining);
-            await container.withdraw(it.type, it.metadata, qty);
-            moved.push(`${it.name}x${qty}`);
-            remaining -= qty;
-            await sleep(120);
-          }
+      for (const req of takeList) {
+        let rem = req.count;
+        for (const it of [...container.containerItems()]) {
+          if (rem <= 0) break;
+          if (req.id !== '*' && it.name !== req.id) continue;
+          const q = Math.min(it.count, rem);
+          await container.withdraw(it.type, it.metadata, q);
+          took[it.name] = (took[it.name] || 0) + q;
+          rem -= q;
+          await sleep(100);
         }
-        return moved.length ? { ok: true, at: chestAt, moved } : { ok: false, at: chestAt, reason: 'item_not_in_chest', error: `Chest does not contain ${itemQuery}` };
-      }
-
-      if (act === 'store' || act === 'deposit') {
-        for (const it of this.bot.inventory.items()) {
-          if (remaining <= 0) break;
-          if (isAll || wanted.has(it.name)) {
-            const qty = Math.min(it.count, remaining);
-            await container.deposit(it.type, it.metadata, qty);
-            moved.push(`${it.name}x${qty}`);
-            remaining -= qty;
-            await sleep(120);
-          }
+        if (req.id !== '*' && Number.isFinite(req.count) && rem > 0) {
+          short[req.id] = (short[req.id] || 0) + rem;
         }
-        return moved.length ? { ok: true, at: chestAt, moved } : { ok: false, at: chestAt, reason: 'item_not_in_inventory', error: `Inventory does not contain ${itemQuery}` };
       }
 
-      return { ok: false, at: chestAt, error: `未知箱子操作：${action}（支持 list / take / store）` };
+      for (const req of putList) {
+        let rem = req.count;
+        for (const it of [...this.bot.inventory.items()]) {
+          if (rem <= 0) break;
+          if (req.id !== '*' && it.name !== req.id) continue;
+          const q = Math.min(it.count, rem);
+          await container.deposit(it.type, it.metadata, q);
+          put[it.name] = (put[it.name] || 0) + q;
+          rem -= q;
+          await sleep(100);
+        }
+        if (req.id !== '*' && Number.isFinite(req.count) && rem > 0) {
+          short[req.id] = (short[req.id] || 0) + rem;
+        }
+      }
+
+      await sleep(80);
+      const hasMoved = Object.keys(took).length > 0 || Object.keys(put).length > 0;
+      const hasShort = Object.keys(short).length > 0;
+      const ok = hasMoved && !hasShort;
+      return {
+        ok,
+        ...(ok ? {} : { reason: hasMoved ? 'partial_short' : 'missing_item', hint: hasShort ? `部分物品数量不足: ${JSON.stringify(short)}` : '箱子或背包中没有匹配物品' }),
+        at: p,
+        moved: { took, put },
+        ...(hasShort ? { short } : {}),
+        contents: summarize(),
+      };
     } catch (e) {
-      return { ok: false, at: chestAt, error: `操作箱子失败：${e.message}` };
+      return { ok: false, reason: 'container_failed', at: p, hint: `操作箱子失败：${e.message}` };
     } finally {
       try { container?.close(); } catch {}
-      this.mode = 'idle';
     }
   },
 
-  async smeltItems(itemQuery = '', count = 0, fuelQuery = '') {
-    const furnaceIds = ['furnace', 'blast_furnace', 'smoker']
-      .map((n) => this.mcData.blocksByName[n]?.id)
-      .filter((id) => id !== undefined);
-    const furnaceBlock = this.bot.findBlock({ matching: furnaceIds, maxDistance: 24 });
-    if (!furnaceBlock) return { ok: false, error: '周围 24 格内没有找到熔炉。' };
+  // Declarative, non-blocking v2 furnace: api.furnace(pos, { input?, fuel?, take? })
+  async furnaceOp(posInput, spec = null) {
+    const p = normPos(posInput, { label: 'pos' });
+    if (spec != null) checkUnknownOpts(spec, ['input', 'fuel', 'take'], 'api.furnace');
+    const target = new Vec3(p.x, p.y, p.z);
+    const furnaceBlock = this.bot.blockAt(target);
+    if (!furnaceBlock) return { ok: false, reason: 'not_loaded', at: p, hint: '熔炉所在区块未加载' };
+    if (!FURNACE_BLOCKS.has(furnaceBlock.name)) {
+      return { ok: false, reason: 'wrong_block', at: p, found: furnaceBlock.name, hint: `(${p.x},${p.y},${p.z}) 不是熔炉，实际为 ${furnaceBlock.name}` };
+    }
 
-    this.cancelCurrentTask();
-    this.cancelled = false;
-    this.mode = 'busy';
     let furnace = null;
     try {
-      await this.gotoGoal(new goals.GoalNear(furnaceBlock.position.x, furnaceBlock.position.y, furnaceBlock.position.z, 3), 12000);
+      if (this.getEyePos().distanceTo(target.offset(0.5, 0.5, 0.5)) > 4.0) {
+        await this.gotoGoal(new goals.GoalNear(p.x, p.y, p.z, 2.8), 12000);
+      }
       furnace = await this.bot.openFurnace(furnaceBlock);
+      await sleep(120);
 
-      const collected = [];
-      const tryTakeOutput = async () => {
+      const taken = {};
+      if (spec?.take) {
         const out = furnace.outputItem();
         if (out && out.count > 0) {
-          const desc = `${out.name}x${out.count}`;
+          taken[out.name] = out.count;
           await furnace.takeOutput();
-          collected.push(desc);
-          return out.count;
-        }
-        return 0;
-      };
-      await tryTakeOutput();
-
-      const q = String(itemQuery || '').trim().toLowerCase();
-      if (['collect', '取', '拿'].includes(q)) {
-        return collected.length ? { ok: true, message: `从熔炉取出了：${collected.join('、')}！` } : { ok: false, error: '熔炉成品槽是空的哦。' };
-      }
-
-      let inputItem = null;
-      if (q) {
-        const wanted = new Set(toIds(itemQuery));
-        inputItem = this.bot.inventory.items().find((i) => wanted.has(i.name));
-      } else {
-        for (const name of SMELTABLE_PRIORITY) {
-          inputItem = this.bot.inventory.items().find((i) => i.name === name);
-          if (inputItem) break;
+          await sleep(120);
         }
       }
 
-      if (!inputItem) {
-        return collected.length
-          ? { ok: true, collected }
-          : { ok: false, error: `No smeltable item found: ${itemQuery || 'any'}` };
+      let addedInputCount = 0;
+      let inputItemType = null;
+      if (spec?.input) {
+        const list = normalizeItemMap(spec.input, this.mcData, 'input');
+        const req = list[0];
+        if (req) {
+          const it = this.bot.inventory.items().find((i) => i.name === req.id);
+          if (!it) {
+            return { ok: false, reason: 'missing_item', at: p, item: req.id, hint: `背包里没有原料 ${req.id}` };
+          }
+          const q = Math.min(it.count, req.count);
+          await furnace.putInput(it.type, it.metadata, q);
+          addedInputCount = q;
+          inputItemType = it.type;
+          await sleep(120);
+        }
       }
 
-      const toSmelt = count > 0 ? Math.min(count, inputItem.count) : Math.min(inputItem.count, 16);
-
-      if (!furnace.fuelItem() && !(furnace.fuel > 0)) {
-        let fuelItem = null;
-        if (fuelQuery) {
-          const fw = new Set(toIds(fuelQuery));
-          fuelItem = this.bot.inventory.items().find((i) => fw.has(i.name));
+      if (spec?.fuel !== undefined && spec?.fuel !== false && spec?.fuel !== null) {
+        const totalItemsToBurn = (furnace.inputItem()?.count || 0) || addedInputCount || 1;
+        if (spec.fuel === 'auto' || spec.fuel === true) {
+          if (!furnace.fuelItem() && !(furnace.fuel > 0)) {
+            let fuelItem = null;
+            for (const fname of FUEL_PRIORITY) {
+              fuelItem = this.bot.inventory.items().find((i) => i.name === fname && i.type !== inputItemType);
+              if (fuelItem) break;
+            }
+            if (!fuelItem) {
+              return { ok: false, reason: 'missing_item', at: p, item: 'coal', hint: '背包里没有可用燃料（煤/木炭/木板/木棍）' };
+            }
+            const cap = FUEL_CAPACITY[fuelItem.name] || 1;
+            const needFuel = Math.min(fuelItem.count, Math.max(1, Math.ceil(totalItemsToBurn / cap)));
+            await furnace.putFuel(fuelItem.type, fuelItem.metadata, needFuel);
+            await sleep(120);
+          }
         } else {
-          for (const fname of FUEL_PRIORITY) {
-            fuelItem = this.bot.inventory.items().find((i) => i.name === fname && i.type !== inputItem.type);
-            if (fuelItem) break;
+          const list = normalizeItemMap(spec.fuel, this.mcData, 'fuel');
+          const req = list[0];
+          if (req) {
+            const fit = this.bot.inventory.items().find((i) => i.name === req.id);
+            if (!fit) return { ok: false, reason: 'missing_item', at: p, item: req.id, hint: `背包里没有燃料 ${req.id}` };
+            await furnace.putFuel(fit.type, fit.metadata, Math.min(fit.count, req.count));
+            await sleep(120);
           }
         }
-        if (!fuelItem) return { ok: false, error: '背包里没有燃料（煤/木炭/木板/木棍），没法点火！' };
-        await furnace.putFuel(fuelItem.type, fuelItem.metadata, Math.min(fuelItem.count, Math.max(1, Math.ceil(toSmelt / 4))));
-        await sleep(200);
       }
 
-      await furnace.putInput(inputItem.type, inputItem.metadata, toSmelt);
-      const deadline = Date.now() + Math.min(65000, toSmelt * 11000 + 3000);
-      while (Date.now() < deadline && !this.cancelled) {
-        await sleep(2000);
-        const inp = furnace.inputItem();
-        const out = furnace.outputItem();
-        if ((out && out.count >= toSmelt) || (!inp && out && out.count > 0)) {
-          await tryTakeOutput();
-          break;
-        }
-        if (!inp && !out) break;
-      }
-      await tryTakeOutput();
+      const inp = furnace.inputItem();
+      const fuel = furnace.fuelItem();
+      const out = furnace.outputItem();
+      const secPerItem = furnaceBlock.name === 'furnace' ? 10 : 5;
+      const etaSec = inp ? inp.count * secPerItem : 0;
 
-      return collected.length
-        ? { ok: true, message: `烧炼完成！收获：${collected.join('、')}！` }
-        : { ok: true, message: `已把 ${inputItem.name}x${toSmelt} 放进熔炉开烤，稍后可以去取成品！` };
+      return {
+        ok: true,
+        at: p,
+        input: inp ? { name: inp.name, count: inp.count } : null,
+        fuel: fuel ? { name: fuel.name, count: fuel.count } : null,
+        output: out ? { name: out.name, count: out.count } : null,
+        ...(Object.keys(taken).length ? { taken } : {}),
+        burning: Boolean(furnace.fuel > 0 || fuel),
+        etaSec,
+      };
     } catch (e) {
-      return { ok: false, error: `使用熔炉失败：${e.message}` };
+      return { ok: false, reason: 'furnace_failed', at: p, hint: `操作熔炉失败：${e.message}` };
     } finally {
       try { furnace?.close(); } catch {}
-      this.mode = 'idle';
     }
   },
 
-  async eatFood() {
-    if (this.eatBusy) return { ok: false, error: '正在吃东西中。' };
-    if (this.bot.food >= 20) return { ok: true, message: '现在饱食度已满，不需要吃东西。' };
-    for (const name of FOOD_PRIORITY) {
-      const food = this.bot.inventory.items().find((i) => i.name === name);
-      if (food) {
-        this.eatBusy = true;
-        try {
-          await this.bot.equip(food, 'hand');
-          await this.bot.consume();
-          return { ok: true, message: `吃了 ${food.name}，饱食度 ${this.bot.food}/20，血量 ${Math.round(this.bot.health)}/20。` };
-        } catch (e) {
-          return { ok: false, error: `吃东西失败：${e.message}` };
-        } finally {
-          this.eatBusy = false;
-        }
+  async eatFood(itemQuery = '') {
+    if (this.eatBusy) return { ok: false, reason: 'busy', hint: '正在吃东西中' };
+    const beforeFood = Math.round(this.bot.food ?? 20);
+    if (beforeFood >= 20) {
+      return { ok: true, ate: null, food: { before: beforeFood, after: beforeFood }, hint: '饱食度已满' };
+    }
+
+    let food = null;
+    if (itemQuery) {
+      const { ids, unknown } = expandIds(itemQuery, this.mcData, 'item');
+      if (ids.length === 0) throw new Error(`未知食物 ID: ${unknown.join(', ') || itemQuery}`);
+      const wanted = new Set(ids);
+      food = this.bot.inventory.items().find((i) => wanted.has(i.name));
+    } else {
+      for (const name of FOOD_PRIORITY) {
+        food = this.bot.inventory.items().find((i) => i.name === name);
+        if (food) break;
       }
     }
-    return { ok: false, error: '背包里没有可吃的食物。' };
-  },
 
-  async sleepInBed() {
-    const bed = this.bot.findBlock({ matching: (b) => this.bot.isABed(b), maxDistance: 24 });
-    if (!bed) return { ok: false, error: '周围 24 格内没有找到床。' };
+    if (!food) {
+      return { ok: false, reason: 'missing_item', hint: itemQuery ? `背包里没有 ${itemQuery}` : '背包里没有可吃的食物' };
+    }
+
+    this.eatBusy = true;
     try {
-      await this.gotoGoal(new goals.GoalNear(bed.position.x, bed.position.y, bed.position.z, 2), 12000);
-      await this.bot.sleep(bed);
-      return { ok: true, message: '躺上床睡觉啦，晚安！' };
+      await this.bot.equip(food, 'hand');
+      await sleep(60);
+      await this.bot.consume();
+      await sleep(100);
+      const afterFood = Math.round(this.bot.food ?? beforeFood);
+      const ok = afterFood > beforeFood;
+      return {
+        ok,
+        ...(ok ? {} : { reason: 'not_confirmed', hint: '进食未提升饱食度（可能被打断）' }),
+        ate: food.name,
+        food: { before: beforeFood, after: afterFood },
+      };
     } catch (e) {
-      return { ok: false, error: `现在没法睡觉：${e.message}` };
+      return { ok: false, reason: 'eat_failed', hint: `吃东西失败：${e.message}` };
+    } finally {
+      this.eatBusy = false;
     }
   },
 };

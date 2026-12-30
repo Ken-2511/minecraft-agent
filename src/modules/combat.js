@@ -1,143 +1,140 @@
 const { goals } = require('mineflayer-pathfinder');
-const { sleep, toIds, HOSTILE_MOBS, snapshotInventory, diffInventory } = require('../utils');
-const WEAPON_PRIORITY = [
-  'netherite_sword', 'diamond_sword', 'iron_sword', 'stone_sword', 'golden_sword', 'wooden_sword',
-  'netherite_axe', 'diamond_axe', 'iron_axe', 'stone_axe', 'wooden_axe',
-];
+const {
+  sleep,
+  toIds,
+  HOSTILE_MOBS,
+  WEAPON_PRIORITY,
+  checkUnknownOpts,
+  snapshotInventory,
+  diffInventory,
+} = require('../utils');
+
+function itemRemainingDura(item) {
+  if (!item || !item.maxDurability) return Infinity;
+  return item.maxDurability - (item.durabilityUsed || 0);
+}
 
 module.exports = {
   async equipBestWeapon() {
     for (const name of WEAPON_PRIORITY) {
-      const item = this.bot.inventory.items().find((i) => i.name === name);
-      if (item) {
-        await this.bot.equip(item, 'hand').catch(() => {});
-        return item.name;
-      }
+      const items = this.bot.inventory.items().filter((i) => i.name === name);
+      if (items.length === 0) continue;
+      const item = items.find((i) => itemRemainingDura(i) > 2) || items[0];
+      await this.bot.equip(item, 'hand').catch(() => {});
+      return item.name;
     }
     return null;
   },
 
-  async attackEntity(entity, timeoutMs = 15000) {
-    if (!entity || !entity.isValid) return { ok: false, error: '目标不存在' };
+  resolveEntity(target) {
+    if (target == null) return null;
+    if (typeof target === 'number') return this.bot.entities[target] || null;
+    if (typeof target === 'object' && target.id !== undefined) {
+      return this.bot.entities[target.id] || null;
+    }
+    if (typeof target === 'string') {
+      const ids = toIds(target);
+      const wanted = ids.length ? new Set(ids) : HOSTILE_MOBS;
+      return this.bot.nearestEntity((e) => {
+        if (!e || !e.position || e === this.bot.entity || e.type === 'player' || e.name === 'item') return false;
+        return e.position.distanceTo(this.bot.entity.position) <= 24 && wanted.has(e.name);
+      });
+    }
+    return null;
+  },
+
+  async attackTarget(target, opts = {}) {
+    checkUnknownOpts(opts, ['once', 'timeoutMs'], 'api.attack');
+    const entity = this.resolveEntity(target);
+    if (!entity || !entity.isValid) {
+      return { ok: false, reason: 'not_found', killed: false, hint: `附近找不到可攻击目标: ${typeof target === 'string' ? target : target?.id || target}` };
+    }
+    const targetName = entity.name || entity.username || 'unknown';
+    const once = Boolean(opts?.once);
+    const timeoutMs = Math.max(2000, Math.min(30000, Number(opts?.timeoutMs) || 15000));
+
     await this.equipBestWeapon();
+
+    if (once) {
+      if (entity.position.distanceTo(this.bot.entity.position) > 3.2) {
+        try {
+          await this.gotoGoal(new goals.GoalNear(entity.position.x, entity.position.y, entity.position.z, 2.5), Math.min(8000, timeoutMs));
+        } catch {}
+      }
+      if (!entity.isValid) return { ok: true, target: targetName, killed: true };
+      if (entity.position.distanceTo(this.bot.entity.position) > 3.6) {
+        return { ok: false, reason: 'out_of_reach', target: targetName, killed: false, hint: '目标太远够不到' };
+      }
+      await this.bot.lookAt(entity.position.offset(0, (entity.height || 1.2) * 0.6, 0), true);
+      this.bot.attack(entity);
+      await sleep(220);
+      return { ok: true, target: targetName, hit: true, killed: !entity.isValid };
+    }
+
     this.bot.pvp.attack(entity);
     const deadline = Date.now() + timeoutMs;
     while (Date.now() < deadline && !this.cancelled && this.bot.pvp.target && entity.isValid) {
-      await sleep(250);
+      await sleep(200);
     }
     try { this.bot.pvp.stop(); } catch {}
-    return { ok: true, defeated: !entity.isValid, target: entity.name };
+    const killed = !entity.isValid;
+    if (this.cancelled) return { ok: false, reason: 'cancelled', target: targetName, killed };
+    return killed
+      ? { ok: true, target: targetName, killed: true }
+      : { ok: false, reason: 'timeout', target: targetName, killed: false, hint: `超时未击杀 ${targetName}（目标仍存活）` };
   },
 
-  async attackMob(mobQuery = '') {
-    const ids = toIds(mobQuery);
-    const targetNames = ids.length ? new Set(ids) : HOSTILE_MOBS;
+  async useEntityTarget(target, itemId = '') {
+    const entity = this.resolveEntity(target);
+    if (!entity || !entity.isValid) {
+      return { ok: false, reason: 'not_found', hint: '目标实体不存在或已离开' };
+    }
+    const targetName = entity.name || entity.username || 'unknown';
 
-    const target = this.bot.nearestEntity((e) => {
-      if (!e || !e.position || e.type === 'player' || e.name === 'item') return false;
-      return e.position.distanceTo(this.bot.entity.position) <= 24 && targetNames.has(e.name);
-    });
-    if (!target) return { ok: false, error: `No target found within 24 blocks: ${mobQuery || 'hostile'}` };
+    if (itemId) {
+      const eq = await this.equipItem(itemId, 'hand');
+      if (!eq.ok) return eq;
+    }
 
-    this.cancelCurrentTask();
-    this.cancelled = false;
-    this.mode = 'busy';
+    if (entity.position.distanceTo(this.bot.entity.position) > 3.4) {
+      try {
+        await this.gotoGoal(new goals.GoalNear(entity.position.x, entity.position.y, entity.position.z, 2.2), 10000);
+      } catch {}
+    }
+    if (!entity.isValid) return { ok: false, reason: 'not_found', target: targetName, hint: '走近时目标已消失' };
+    if (entity.position.distanceTo(this.bot.entity.position) > 4.2) {
+      return { ok: false, reason: 'out_of_reach', target: targetName, hint: '距离实体太远够不到' };
+    }
+
+    const beforeInv = snapshotInventory(this.bot);
+    const beforeVehicle = this.bot.vehicle?.name || null;
+    await this.bot.lookAt(entity.position.offset(0, (entity.height || 1.0) * 0.6, 0), true);
+    await sleep(80);
+
     try {
-      return await this.attackEntity(target, 15000);
-    } finally {
-      this.mode = 'idle';
-    }
-  },
-
-  setGuardMode(enable = true) {
-    if (!enable) {
-      this.cancelCurrentTask();
-      return { ok: true, guard: false };
-    }
-    const owner = this.getPlayerEntity(this.ownerName);
-    if (!owner) return { ok: false, error: `附近看不到 ${this.ownerName}，暂时没法开启贴身护卫。` };
-
-    this.cancelCurrentTask();
-    this.cancelled = false;
-    this.mode = 'guard';
-
-    this.guardInterval = setInterval(async () => {
-      if (this.mode !== 'guard' || this.cancelled) return;
-      const ownerEnt = this.getPlayerEntity(this.ownerName);
-      const hostile = this.bot.nearestEntity((e) => {
-        if (!e || !e.position || !HOSTILE_MOBS.has(e.name)) return false;
-        const ref = ownerEnt ? ownerEnt.position : this.bot.entity.position;
-        return e.position.distanceTo(ref) <= 10;
-      });
-      if (hostile) {
-        if (this.bot.pvp.target !== hostile) {
-          await this.equipBestWeapon();
-          this.bot.pvp.attack(hostile);
-        }
+      if (itemId && typeof this.bot.useOn === 'function') {
+        await this.bot.useOn(entity);
       } else {
-        if (this.bot.pvp.target) this.bot.pvp.stop();
-        if (ownerEnt && ownerEnt.position.distanceTo(this.bot.entity.position) > 4) {
-          this.bot.pathfinder.setMovements(this.movements);
-          this.bot.pathfinder.setGoal(new goals.GoalFollow(ownerEnt, 3), true);
-        }
+        await this.bot.activateEntity(entity);
       }
-    }, 800);
-
-    return { ok: true, guard: true, owner: this.ownerName };
-  },
-
-  async startFishing(count = 3, onCatch = null) {
-    const rod = this.bot.inventory.items().find((i) => i.name === 'fishing_rod');
-    if (!rod) return { ok: false, error: '背包里没有钓鱼竿（fishing_rod）呢！' };
-
-    const waterBlock = this.bot.findBlock({ matching: this.mcData.blocksByName.water?.id, maxDistance: 36 });
-    if (!waterBlock) return { ok: false, error: '周围 36 格内没有找到水面，带我去水边吧！' };
-
-    const targetCatches = Math.max(1, Math.min(20, Number(count) || 3));
-    this.cancelCurrentTask();
-    this.cancelled = false;
-    this.mode = 'busy';
-
-    let caught = 0;
-    const gainedTotals = {};
-    try {
-      await this.gotoGoal(new goals.GoalNear(waterBlock.position.x, waterBlock.position.y, waterBlock.position.z, 3), 18000);
-      for (let i = 0; i < targetCatches && !this.cancelled; i++) {
-        const curRod = this.bot.inventory.items().find((it) => it.name === 'fishing_rod');
-        if (!curRod) break;
-        await this.bot.equip(curRod, 'hand');
-        await this.bot.lookAt(waterBlock.position.offset(0.5, 0.5, 0.5), true);
-        await sleep(200);
-
-        const before = snapshotInventory(this.bot);
-
-        try {
-          await Promise.race([
-            this.bot.fish(),
-            new Promise((_, rej) => setTimeout(() => {
-              try { this.bot.activateItem(); } catch {}
-              rej(new Error('等鱼上钩超时'));
-            }, 45000)),
-          ]);
-          await sleep(500);
-          caught++;
-
-          const { produced } = diffInventory(before, snapshotInventory(this.bot));
-          const gained = [];
-          for (const [k, diff] of Object.entries(produced)) {
-            gainedTotals[k] = (gainedTotals[k] || 0) + diff;
-            gained.push(`${k}x${diff}`);
-          }
-          if (onCatch && gained.length) onCatch(caught, targetCatches, gained.join('、'));
-        } catch {
-          if (this.cancelled) break;
-        }
-      }
-    } finally {
-      this.mode = 'idle';
+      await sleep(240);
+    } catch (e) {
+      return { ok: false, reason: 'interact_failed', target: targetName, hint: String(e?.message || e) };
     }
 
-    if (caught === 0) return { ok: false, error: '水边没钓到鱼，换个开阔一点的水面试试！' };
-    return { ok: true, caught, loot: gainedTotals };
+    const { produced, consumed } = diffInventory(beforeInv, snapshotInventory(this.bot));
+    const afterVehicle = this.bot.vehicle?.name || null;
+    const vehicleChanged = afterVehicle !== beforeVehicle;
+    const invChanged = Object.keys(produced).length > 0 || Object.keys(consumed).length > 0;
+    const ok = invChanged || vehicleChanged || !itemId;
+
+    return {
+      ok,
+      ...(ok ? {} : { reason: 'no_effect', hint: `对 ${targetName} 使用 ${itemId} 未检测到物品消耗或产出（可能处于冷却/幼年/已剪毛）` }),
+      target: targetName,
+      ...(Object.keys(consumed).length ? { used: consumed } : {}),
+      ...(Object.keys(produced).length ? { got: produced } : {}),
+      ...(vehicleChanged ? { vehicle: afterVehicle } : {}),
+    };
   },
 };

@@ -1,9 +1,11 @@
-// @description 绘制周围地上/地下通用的 2D 俯视字符地形图与相对高度图，支持 args: { radius }（默认 6，上限 10）
+// @description 绘制周围 2D 俯视字符地形图与相对高度图（区分静态水源 ~ 与流动水 w），用于建房/倒水/施工前后全局验收
+// @args {radius?: number}
 
-const pos = api.getPos();
-if (!pos) return { ok: false, error: '无法获取当前坐标' };
+const me = api.self();
+if (!me?.pos) return { ok: false, error: '无法获取当前坐标' };
 
-const owner = api.getOwnerPos();
+const pos = me.pos;
+const owner = me.owner;
 const radius = Math.max(2, Math.min(10, Number(args?.radius) || 6));
 const floorRefY = pos.y - 1;
 
@@ -12,13 +14,13 @@ const PASSABLE = new Set([
   'torch', 'wall_torch', 'soul_torch', 'vine', 'snow', 'wheat', 'carrots', 'potatoes',
   'beetroots', 'dandelion', 'poppy', 'brown_mushroom', 'red_mushroom', 'firefly_bush',
 ]);
-const isPassable = (b) => !b || b.boundingBox === 'empty' || PASSABLE.has(b.name);
+const isPassable = (b) => !b || !b.solid || PASSABLE.has(b.name);
 
 const classify = (blk, above) => {
   const n = blk?.name || '';
   const an = above?.name || '';
   if (n === 'lava') return '!';
-  if (n === 'water') return '~';
+  if (n === 'water') return blk.fluid?.source ? '~' : 'w';
   if (n === 'farmland' || an === 'wheat' || an === 'carrots' || an === 'potatoes') return 'F';
   if (n === 'chest' || n === 'trapped_chest' || n === 'barrel' || an === 'chest' || an === 'barrel') return 'C';
   if (n.includes('ore')) return 'O';
@@ -44,15 +46,14 @@ for (let dz = -radius; dz <= radius; dz++) {
 
   for (let dx = -radius; dx <= radius; dx++) {
     const x = pos.x + dx;
-
-    // Scan around bot's layer for highest walkable surface (works both outdoors & inside caves/rooms)
     let surfaceY = null;
     let surfaceBlk = null;
     let aboveBlk = null;
+
     for (let y = pos.y + 3; y >= pos.y - 4; y--) {
-      const b = api.blockAt(x, y, z);
-      const a1 = api.blockAt(x, y + 1, z);
-      const a2 = api.blockAt(x, y + 2, z);
+      const b = api.block({ x, y, z });
+      const a1 = api.block({ x, y: y + 1, z });
+      const a2 = api.block({ x, y: y + 2, z });
       if (b && !isPassable(b) && isPassable(a1) && isPassable(a2)) {
         surfaceY = y;
         surfaceBlk = b;
@@ -75,8 +76,7 @@ for (let dz = -radius; dz <= radius; dz++) {
     } else if (surfaceBlk) {
       sym = classify(surfaceBlk, aboveBlk);
     } else {
-      // Wall/pillar: check if ore or log is exposed at eye level
-      const eyeBlk = api.blockAt(x, pos.y + 1, z) || api.blockAt(x, pos.y, z);
+      const eyeBlk = api.block({ x, y: pos.y + 1, z }) || api.block({ x, y: pos.y, z });
       if (eyeBlk?.name?.includes('ore')) sym = 'O';
       else if (eyeBlk?.name?.endsWith('_log') || eyeBlk?.name?.endsWith('_leaves')) sym = 'T';
       else if (eyeBlk?.name === 'chest' || eyeBlk?.name === 'barrel') sym = 'C';
@@ -94,7 +94,7 @@ return {
   origin: pos,
   xRange: [pos.x - radius, pos.x + radius],
   zRange: [pos.z - radius, pos.z + radius],
-  legend: '@=me P=owner .=floor ~=water !=lava F=farm C=chest T=tree O=ore #=solid/wall; height=dy vs standing floor (W=wall/blocked)',
+  legend: '@=me P=owner .=floor ~=water_source w=flowing_water !=lava F=farm C=chest T=tree O=ore #=solid/wall; height=dy vs floor (W=wall)',
   terrain,
   height,
 };

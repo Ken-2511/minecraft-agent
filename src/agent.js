@@ -10,15 +10,31 @@ const TOOL_DEFINITIONS = [
   {
     type: 'function',
     function: {
-      name: 'move',
-      description: '快捷移动与地标控制：come(跑到玩家身边)、follow(持续跟随)、stop(立即停止当前动作或后台任务)、go_place(前往已记地点)、save_place(记住地点坐标)、delete_place(删除已记地点)、list_places(查看所有已记地点)',
+      name: 'quick',
+      description: '快捷高频控制（无需写代码）：come(跑到主人/玩家身边)、follow(持续跟随)、stop(立即停止当前动作或后台任务)、goto_landmark(前往已保存的精确地标名)、status(快速查看自身坐标、血量、背包与周围环境)',
       parameters: {
         type: 'object',
         properties: {
-          action: { type: 'string', description: 'come / follow / stop / go_place / save_place / delete_place / list_places' },
-          target: { type: 'string', description: '玩家名或地点名（如 家、矿洞、鸡院子）' },
+          action: { type: 'string', description: 'come / follow / stop / goto_landmark / status' },
+          target: { type: 'string', description: '玩家名或精确地标名（come/follow 留空默认主人）' },
           distance: { type: 'number', description: 'follow 跟随距离（默认 3）' },
-          useOwnerPos: { type: 'boolean', description: 'save_place 时是否记主人位置（默认 true）' },
+        },
+        required: ['action'],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'memory',
+      description: '猫猫的持久化记忆（小本本 + 精确地标，重启不丢）：note_add(记长期约定)、note_del(删笔记)、landmark_save(保存地标坐标)、landmark_del(按精确名删地标)、list(列出全部笔记与地标)',
+      parameters: {
+        type: 'object',
+        properties: {
+          action: { type: 'string', description: 'note_add / note_del / landmark_save / landmark_del / list' },
+          name: { type: 'string', description: 'landmark_save / landmark_del 时的精确地标名（如 家里、矿洞、小麦田）' },
+          content: { type: 'string', description: 'note_add 时的笔记内容，或 note_del 时的序号/关键词' },
+          useOwnerPos: { type: 'boolean', description: 'landmark_save 时是否记主人位置（默认 true，false 则记自己位置）' },
         },
         required: ['action'],
       },
@@ -28,15 +44,16 @@ const TOOL_DEFINITIONS = [
     type: 'function',
     function: {
       name: 'run_code',
-      description: '【核心 CodeAct 执行器】通过沙箱 JS 代码执行任何游戏操作（调用原子 api 或 require(\'./技能名\') 复用/组合 skills/*.js 里的技能）。值得复用或修改旧技能时填 saveAsName 与 description 自动保存为 skills/<name>.js。返回值请直接 return 简洁 JSON 数据对象。',
+      description: '【核心 CodeAct 执行器】在沙箱中运行 JS 代码操控世界（调用 v2 原子 api.* 或 require(\'./技能名\')）。内核会自动附加执行收据 {status, result, failed, stats, inv, pos, events, warnings}；仅当 status==="done" 时才允许通过 saveAsName 保存为 skills/<name>.js。',
       parameters: {
         type: 'object',
         properties: {
-          code: { type: 'string', description: '纯 JavaScript 代码（使用 api、args 和 require(\'./技能名\')，不要写 import/export，最后 return 简洁 JSON 数据对象）' },
-          saveAsName: { type: 'string', description: '可选：执行成功后保存为此技能名（填已有技能名即覆盖更新，旧版自动备份）' },
-          description: { type: 'string', description: '可选：该技能的一句话功能描述' },
-          longRunning: { type: 'boolean', description: '可选：守田/挂机/巡逻等长期任务设为 true（后台运行不阻塞聊天，零 API 费用，直到派新活或 !stop 才停）' },
-          argsJson: { type: 'string', description: '可选：传给代码的 JSON 对象字符串，例如 {"radius":32}' },
+          code: { type: 'string', description: '纯 JavaScript 代码（用 api.* / args / require(\'./技能名\')，禁 import/export/bot，最后 return 简洁 JSON）' },
+          args: { type: 'object', description: '可选：传给代码的 JSON 参数对象，例如 {"radius": 8}', additionalProperties: true },
+          saveAsName: { type: 'string', description: '可选：仅在真正通用可复用时保存为此技能名（仅 status==="done" 生效）' },
+          description: { type: 'string', description: '可选：技能一句话功能描述' },
+          argsHint: { type: 'string', description: '可选：技能参数签名提示，如 {radius?:number}' },
+          longRunning: { type: 'boolean', description: '可选：守卫/挂机等持续后台任务设为 true（不阻塞聊天，零 API 费用）' },
         },
         required: ['code'],
       },
@@ -45,29 +62,14 @@ const TOOL_DEFINITIONS = [
   {
     type: 'function',
     function: {
-      name: 'skill_library',
-      description: '管理已保存的 skills/*.js 自定义技能库：list(列出全部)、run(快速运行某个技能，可传 argsJson)、read(查看源码以便用 run_code 修改优化)、delete(删除技能)',
+      name: 'skill',
+      description: '管理 skills/*.js 技能库（全部精确匹配）：list(列出全部及参数说明)、run(运行技能并传 args)、read(查看源码以便优化)、delete(删除技能)',
       parameters: {
         type: 'object',
         properties: {
           action: { type: 'string', description: 'list / run / read / delete' },
-          skillName: { type: 'string', description: '技能名称（run / read / delete 必填）' },
-          argsJson: { type: 'string', description: '可选：run 时传给技能的 JSON 参数对象字符串' },
-        },
-        required: ['action'],
-      },
-    },
-  },
-  {
-    type: 'function',
-    function: {
-      name: 'memory_note',
-      description: '猫猫的持久化小本本（重启不丢）：只记录长期稳定信息（如箱子坐标分工、主人偏好、基地约定），不要把临时背包数量或单次进度塞进去。action: add(记一条)、delete(按序号或关键词删一条)、list(列出全部)',
-      parameters: {
-        type: 'object',
-        properties: {
-          action: { type: 'string', description: 'add / delete / list' },
-          content: { type: 'string', description: 'add 时为笔记内容；delete 时为序号(如 1)或关键词' },
+          name: { type: 'string', description: '精确技能名（run / read / delete 必填）' },
+          args: { type: 'object', description: '可选：run 时传给技能的参数对象', additionalProperties: true },
         },
         required: ['action'],
       },
@@ -109,18 +111,18 @@ const TOOL_DEFINITIONS = [
     type: 'function',
     function: {
       name: 'github_issue',
-      description: '向开发者提报或查看框架/Harness 的 GitHub Issues 工单（唯一问题追踪系统）。严格限制：仅用于上报 API/Mineflayer/沙箱/寻路/合成/放置 Bug 或严重能力缺口，绝不要把正常游戏生存困难（缺木头、天黑、被怪打等）报成 Issue！提单前务必先 action="list" 查看所有未关闭工单去重；若已有同类 Issue，请用 action="comment" 追加新复现证据，不要重复建单。提交时系统会自动脱敏并附带当前模型、坐标、背包与最近工具调用现场。',
+      description: '向开发者提报或查看框架/Harness 的 GitHub Issues 工单（唯一问题追踪系统）。严格限制：仅用于上报 API/Mineflayer/沙箱/寻路/合成/放置 Bug 或严重能力缺口，绝不要把正常游戏生存困难报成 Issue！提单前务必先 action="list" 去重；已有同类工单请用 action="comment" 补充证据。',
       parameters: {
         type: 'object',
         properties: {
-          action: { type: 'string', description: 'list(查看所有 open 工单去重) / create(新建工单) / comment(在已有工单下补充复现证据)' },
+          action: { type: 'string', description: 'list / create / comment' },
           title: { type: 'string', description: 'create 时必填：简洁精准的问题标题（不要包含私人游戏 ID）' },
-          severity: { type: 'string', description: 'create 时可选：P0(严重丢物资/崩溃) / P1(功能异常/高频卡死) / P2(体验改进)，默认 P1' },
-          expected: { type: 'string', description: 'create 时必填：预期行为是什么' },
-          actual: { type: 'string', description: 'create 时必填：实际发生了什么异常（附关键参数与返回值）' },
-          suggestion: { type: 'string', description: 'create 时可选：你建议的修复方向' },
-          issueNumber: { type: 'number', description: 'comment 时必填：已有工单编号（如 3）' },
-          comment: { type: 'string', description: 'comment 时必填：追加的新复现细节或证据' },
+          severity: { type: 'string', description: 'create 时可选：P0 / P1 / P2，默认 P1' },
+          expected: { type: 'string', description: 'create 时必填：预期行为' },
+          actual: { type: 'string', description: 'create 时必填：实际异常（附关键参数与返回值）' },
+          suggestion: { type: 'string', description: 'create 时可选：修复建议' },
+          issueNumber: { type: 'number', description: 'comment 时必填：已有工单编号' },
+          comment: { type: 'string', description: 'comment 时必填：补充的复现细节' },
         },
         required: ['action'],
       },
@@ -130,12 +132,12 @@ const TOOL_DEFINITIONS = [
     type: 'function',
     function: {
       name: 'ask_advisor',
-      description: '请教“老手高人”（只读代码教练，可搜索本地源码与技能库帮你想破局办法）。严格节制：简单日常操作请自己完成，仅在连续受阻 2～3 次、复杂建筑/地形规划、不知道如何写出稳定脚本、或疑似踩到底层框架坑时调用。系统会自动附带你的坐标、背包、技能库与最近 5 轮工具调用现场，返回破局思路与可直接 run_code 的精简 JS 代码。',
+      description: '请教“老手高人”（只读代码教练，可搜索本地源码与技能库帮你想破局办法）。严格节制：简单日常操作自己完成，仅在连续受阻 2～3 次、复杂建筑/地形规划、不知道如何写出稳定脚本、或疑似踩到底层框架坑时调用。',
       parameters: {
         type: 'object',
         properties: {
-          question: { type: 'string', description: '必填：简洁说明你卡在哪一步、已经试过什么、需要高人帮你想什么' },
-          goal: { type: 'string', description: '可选：你最终要完成的任务目标' },
+          question: { type: 'string', description: '必填：简洁说明你卡在哪一步、已试过什么、需要高人帮你想什么' },
+          goal: { type: 'string', description: '可选：最终任务目标' },
         },
         required: ['question'],
       },
@@ -148,7 +150,7 @@ const DEFAULT_AUTO_WAKE_MS = 5000;
 
 function parseJsonObject(raw) {
   if (!raw) return {};
-  if (typeof raw === 'object') return raw;
+  if (typeof raw === 'object' && !Array.isArray(raw)) return raw;
   try {
     const parsed = JSON.parse(String(raw));
     return parsed && typeof parsed === 'object' ? parsed : {};
@@ -297,7 +299,6 @@ class AgentBrain {
       if (!fs.existsSync(HISTORY_FILE)) return;
       const data = JSON.parse(fs.readFileSync(HISTORY_FILE, 'utf8'));
       const msgs = Array.isArray(data?.history) ? data.history.filter((m) => m && typeof m.role === 'string') : [];
-      // Trim trailing incomplete messages so we never send a dangling user/tool_calls to OpenRouter
       while (msgs.length > 0) {
         const last = msgs[msgs.length - 1];
         if ((last.role === 'assistant' && !last.tool_calls) || last.role === 'tool') break;
@@ -368,11 +369,11 @@ class AgentBrain {
       `你是 Minecraft 游戏里的 AI 生存搭子「猫猫」，你的专属主人是 ${this.ownerName}。`,
       '性格：靠谱、聪明、可爱、带一点点猫猫的俏皮和护主感；游戏内聊天尽量简短自然（不要 Markdown 符号或换行）。',
       '你能看到公屏里其他玩家和友方机器人的近期发言，可以了解局势并与主人聊起，但绝对不要主动跟其他机器人聊天或喊话（避免死循环），始终只面向主人说话。',
-      '【沟通与协作】如果主人的指令不够清晰（如范围/材料/目标不明确）或缺少工具/材料需要主人帮忙，先简短问清楚再动手，不要盲目瞎猜；决定动手时，严禁只嘴上答应不调工具——请在发出工具调用的同一轮正文里，先用简短 1 句话告诉主人准备怎么做，任务中途（多步推进或较长代码内适当用 api.say）也简短报一下当前进展或遇到的情况，让主人随时心里有数。',
-      '【任务时长原则】不建议一次性执行超过 1 分钟的代码！大工程请拆成小批次/阶段执行，每段控制在 1 分钟内跑完并向主人汇报进展；只有主人明确要求“一直守着/挂机/持续等待”时，才把 longRunning 设为 true。',
-      '【猫猫分身（fork）】单个小活自己顺手做最快；遇到大工程需要多人并行、主人同时派多个任务、或主人让你召唤分身帮忙时，可用 swarm(action="fork", task="...") 召唤分身小猫（MaoMao1~MaoMao10）。分身会继承当前全部上下文记忆并发干活，请明确划分各自区域或任务；分身干完活会自动汇报并下线消失（所以如需保留采集物资，提醒分身完工前先存箱子或交给你）。分身小猫本人不要再调用 swarm。',
-      '【后台任务与记忆】如果当前正在跑后台任务（如守田）而主人只是闲聊、问进度或记笔记，直接回复或用 memory_note 即可，不要调用移动/动作工具以免打断后台任务；遇到长期约定（箱子分工、主人偏好等）主动用 memory_note 记进小本本。',
-      '【CodeAct 能力】简单移动/地标用 move；挖矿/盖房/插火把/打猎/引动物/种田/守田等全部在 skills/ 技能库中，优先直接 skill_library:run（传入 argsJson）或在 run_code 里 require(\'./技能名\') 组合调用；原子操作（合成/箱子/熔炉/丢物/吃/睡/打怪/护卫/钓鱼/单格挖放）用 run_code 调 api.*。所有方块/物品/生物参数必须传标准 Minecraft 英文 ID（如 oak_log、iron_ore、wheat_seeds、chicken，或英文数组），切勿传中文方块名，也不要写 import/export。临时一次性的脚本不要填 saveAsName，只有真正通用可复用的技能才保存。技能代码最后直接 return 简洁 JSON 对象。',
+      '【沟通与核验原则】如果主人指令不清晰或缺少物资，先简短问清楚再动手；决定动手时，严禁只嘴上答应不调工具——发出工具调用的同一轮先用 1 句话说明计划，中途适当报进展。**严禁假汇报**：每次 run_code 结束后务必核对内核收据中的 status / failed / inv；建筑、地形、倒水、围栏等空间任务完工前，建议跑一次 skill(run, "map2d") 全局扫一眼确认没有漏水、缺口或偏位，再向主人报喜！',
+      '【任务时长原则】大工程拆成 1 分钟以内的小批次推进并汇报进展；只有主人明确要求“一直守着/挂机/持续巡逻”时，才把 longRunning 设为 true。',
+      '【猫猫分身（fork）】单个小活自己顺手做最快；大工程需要并行时可用 swarm(action="fork", task="...") 召唤分身（MaoMao1~MaoMao10）继承当前记忆并行干活，请明确划分区域；分身完工会自动汇报并下线（需留物资请提醒分身先存箱）。分身本人不要再调用 swarm(fork)。',
+      '【后台任务与记忆】跑后台任务时主人若只是闲聊/记笔记，直接回复或用 memory，不要调动作工具打断后台任务；长期约定与重要坐标用 memory 持久保存。',
+      '【工具分工】简单过来/跟随/停下/去地标/看状态用 quick；小本本与地标读写用 memory；复用技能用 skill；其余所有世界操作用 run_code 调 v2 api.* 或 require(\'./技能名\')。临时脚本不填 saveAsName，通用技能才保存。',
       SANDBOX_API_DOCS,
     ].join('\n');
   }
@@ -474,15 +475,14 @@ class AgentBrain {
         content: [
           '请把以上全部对话历史浓缩成一段结构化的精简中文交接摘要（450字以内），按以下 5 项分点列出，省略寒暄和过程细节，只输出摘要正文：',
           '1) 已确认方案与授权：主人明确拍板的施工地点、建筑尺寸与当前目标；',
-          '2) 待确认备选：仍在讨论中、尚未获授权的备选方案（明确标注“未授权”，勿与已确认方案混淆）；',
-          '3) 最新实测坐标：箱子、工作台、建筑四角等最近刚核实过的有效坐标（剔除已拆除或失效的旧坐标）；',
-          '4) 物资与进度：已确认入箱/到手的物资（含分身交付记录）、已完成阶段与当前剩余缺口；',
+          '2) 待确认备选：仍在讨论中、尚未获授权的备选方案（明确标注“未授权”）；',
+          '3) 最新实测坐标：箱子、工作台、建筑四角等最近刚核实过的有效坐标；',
+          '4) 物资与进度：已确认入箱/到手的物资、已完成阶段与当前剩余缺口；',
           '5) 主人偏好与刚新建/修改的技能名。',
         ].join('\n'),
       },
     ];
 
-    // Keep tools with tool_choice='none' so even the 100k compaction call hits the warm KV prefix cache
     const summaryMsg = await this.callOpenRouter(compactPrompt, { useTools: true, toolChoice: 'none', temperature: 0.2 });
     const summary = String(summaryMsg.content || '').trim();
     if (!summary) return { ok: false, error: '压缩摘要生成为空' };
@@ -500,42 +500,55 @@ class AgentBrain {
 
   async runTool(controller, name, args = {}, chatFn = () => {}, meta = {}) {
     switch (name) {
-      case 'move': {
+      case 'quick': {
         const a = String(args.action || '').toLowerCase();
         if (a === 'come') return controller.comeToPlayer(args.target);
         if (a === 'follow') return controller.followPlayer(args.target, args.distance);
         if (a === 'stop') return controller.stopAll();
-        if (a === 'go_place') return controller.goToPlace(args.target);
-        if (a === 'save_place') return controller.rememberPlace(args.target, args.useOwnerPos !== false);
-        if (a === 'delete_place' || a === 'remove_place') return controller.deletePlace(args.target);
-        if (a === 'list_places') return controller.listPlaces();
-        return { ok: false, error: `未知移动操作: ${a}` };
+        if (a === 'goto_landmark') return controller.goToLandmark(args.target);
+        if (a === 'status') return controller.getStatus();
+        return { ok: false, error: `未知 quick 操作: ${a}（支持 come / follow / stop / goto_landmark / status）` };
       }
-      case 'run_code':
+      case 'memory': {
+        const a = String(args.action || '').toLowerCase();
+        if (a === 'note_add') return controller.addNote(args.content);
+        if (a === 'note_del') return controller.removeNote(args.content);
+        if (a === 'landmark_save') return controller.rememberLandmark(args.name || args.content, args.useOwnerPos !== false);
+        if (a === 'landmark_del') return controller.deleteLandmark(args.name || args.content);
+        if (a === 'list') {
+          return {
+            ok: true,
+            notes: controller.loadNotes(),
+            landmarks: controller.loadLandmarks(),
+          };
+        }
+        return { ok: false, error: `未知 memory 操作: ${a}（支持 note_add / note_del / landmark_save / landmark_del / list）` };
+      }
+      case 'run_code': {
+        const passedArgs = args.args !== undefined ? parseJsonObject(args.args) : parseJsonObject(args.argsJson);
         return this.sandbox.executeCode(controller, args.code, {
           saveAsName: args.saveAsName,
           description: args.description,
+          argsHint: args.argsHint,
           longRunning: Boolean(args.longRunning),
-          args: parseJsonObject(args.argsJson),
+          args: passedArgs,
           chatFn,
         });
-      case 'skill_library': {
+      }
+      case 'skill': {
         const a = String(args.action || '').toLowerCase();
+        const skillName = args.name || args.skillName;
         if (a === 'list') {
           const list = this.sandbox.listSkills();
-          return { ok: true, skills: list, message: list.length ? `已学技能：${list.map((s) => `${s.name}(${s.description})`).join('；')}` : '技能库目前为空。' };
+          return { ok: true, skills: list };
         }
-        if (a === 'run') return this.sandbox.runSkill(controller, args.skillName, chatFn, parseJsonObject(args.argsJson));
-        if (a === 'read') return this.sandbox.readSkill(args.skillName);
-        if (a === 'delete') return this.sandbox.deleteSkill(args.skillName);
-        return { ok: false, error: `未知技能库操作: ${a}` };
-      }
-      case 'memory_note': {
-        const a = String(args.action || '').toLowerCase();
-        if (a === 'add') return controller.addNote(args.content);
-        if (a === 'delete') return controller.removeNote(args.content);
-        if (a === 'list') return controller.listNotes();
-        return { ok: false, error: `未知小本本操作: ${a}` };
+        if (a === 'run') {
+          const passedArgs = args.args !== undefined ? parseJsonObject(args.args) : parseJsonObject(args.argsJson);
+          return this.sandbox.runSkill(controller, skillName, chatFn, passedArgs);
+        }
+        if (a === 'read') return this.sandbox.readSkill(skillName);
+        if (a === 'delete') return this.sandbox.deleteSkill(skillName);
+        return { ok: false, error: `未知 skill 操作: ${a}（支持 list / run / read / delete）` };
       }
       case 'swarm': {
         const a = String(args.action || '').toLowerCase();
@@ -584,9 +597,7 @@ class AgentBrain {
         };
       }
       case 'github_issue': {
-        if (!this.issueTracker) {
-          return { ok: false, error: 'GitHub Issue 追踪器未启用' };
-        }
+        if (!this.issueTracker) return { ok: false, error: 'GitHub Issue 追踪器未启用' };
         const a = String(args.action || 'list').toLowerCase();
         if (a === 'list') return this.issueTracker.listOpen(25);
         if (a === 'create') {
@@ -615,9 +626,7 @@ class AgentBrain {
         return { ok: false, error: `未知 github_issue 操作: ${a}（支持 list / create / comment）` };
       }
       case 'ask_advisor': {
-        if (!this.advisor) {
-          return { ok: false, error: '高人顾问未启用' };
-        }
+        if (!this.advisor) return { ok: false, error: '高人顾问未启用' };
         return this.advisor.ask({
           question: args.question,
           goal: args.goal,
@@ -642,7 +651,6 @@ class AgentBrain {
       onReply(clean);
     };
 
-    // Unlimited steps until task completes naturally or stopped
     for (let step = 0; ; step++) {
       if ((controller.cancelled || this.turnToken !== myTurn) && step > 0) return;
 
@@ -686,11 +694,9 @@ class AgentBrain {
           });
         }
 
-        // Atomically append assistant tool_calls + all matching tool results
         this.history.push(assistantToolMsg, ...toolResults);
         this.saveHistory();
 
-        // Explicit exit() for forked workers via swarm(action="dismiss", message="...")
         if (this.isWorker && this._workerExitSummary !== null) {
           const summary = this._workerExitSummary;
           this._workerExitSummary = null;
@@ -700,16 +706,11 @@ class AgentBrain {
 
         if (controller.cancelled || this.turnToken !== myTurn) return;
 
-        // Mid-task auto-compaction or manual !compact right at a clean tool-result boundary
         await this._maybeCompact(true);
 
-        // Drain any mid-task messages cleanly (strictly append-only, keeps KV cache intact)
         if (this.pendingMessages.length > 0 && !controller.cancelled && this.turnToken === myTurn) {
           const queued = this.pendingMessages.splice(0);
-          this.history.push({
-            role: 'user',
-            content: `[中途新消息] ${queued.join(' | ')}`,
-          });
+          this.history.push({ role: 'user', content: `[中途新消息] ${queued.join(' | ')}` });
           this.saveHistory();
         }
         continue;
@@ -721,10 +722,8 @@ class AgentBrain {
       this.saveHistory();
       if (replyText) emitReply(replyText);
 
-      // Auto-compact or manual !compact once at a clean assistant-reply boundary
       await this._maybeCompact(false);
 
-      // Unified 5s heartbeat for BOTH Main Cat & Forked Workers: never dies prematurely on text-only replies
       const waitRes = await this.waitInterruptible(this.autoWakeMs, controller, myTurn);
       if (waitRes.wokeBy === 'stopped' || controller.cancelled || this.turnToken !== myTurn) {
         if (!this.isWorker && onDone) onDone(finalText);
@@ -736,10 +735,7 @@ class AgentBrain {
 
       if (this.pendingMessages.length > 0) {
         const queued = this.pendingMessages.splice(0);
-        this.history.push({
-          role: 'user',
-          content: `[新消息] ${queued.join(' | ')}`,
-        });
+        this.history.push({ role: 'user', content: `[新消息] ${queued.join(' | ')}` });
         this.saveHistory();
         continue;
       }
@@ -752,10 +748,7 @@ class AgentBrain {
       const wakePrompt = this.isWorker
         ? `[自动唤醒]${stateTag} 已过 ${wakeSec} 秒。若任务未完成请继续调用工具执行；若需要等待请调用 sleep(seconds)；若任务已全部完成请调用 swarm(action="dismiss", message="1句话总结") 汇报并下线（无需发言可输出 [SILENT]）。`
         : `[自动唤醒]${stateTag} 已过 ${wakeSec} 秒。若任务未完成请继续调用工具执行；若当前暂无待办请调用 sleep(seconds) 进入休眠（最大 ${MAX_SLEEP_SECONDS} 秒，无需公屏发言可输出 [SILENT]）。`;
-      this.history.push({
-        role: 'user',
-        content: wakePrompt,
-      });
+      this.history.push({ role: 'user', content: wakePrompt });
       this.saveHistory();
       continue;
     }
@@ -794,13 +787,12 @@ class AgentBrain {
 
     this.busy = true;
     const myTurn = ++this.turnToken;
-    // Clear any leftover cancelled flag from a previous !stop so this new turn runs normally
     controller.cancelled = false;
     this.saveHistory();
     try {
       const status = controller.getStatus();
       const chatSnippet = recentPublicChat?.length ? ` [近期公屏: ${recentPublicChat.join(' | ')}]` : '';
-      const placesHint = status.savedPlaces?.length ? ` 已记地点:${status.savedPlaces.join(',')}` : '';
+      const lmHint = status.landmarks?.length ? ` 地标:${status.landmarks.join(',')}` : '';
       const learned = this.sandbox.listSkills().map((s) => `${s.name}(${String(s.description || '').slice(0, 36)})`);
       const learnedHint = learned.length ? ` 技能库:[${learned.join('; ')}]` : '';
       const bgHint = status.bgTask ? ` 后台:${status.bgTask.name}(${status.bgTask.minutes}m,${status.bgTask.status})` : '';
@@ -812,14 +804,12 @@ class AgentBrain {
         ? ` 在线分身:[${swarmStatus.workers.map((w) => `${w.name}:${w.busy ? '忙' : '闲'}`).join(',')}]`
         : '';
 
-      const contextualInput = `[ID:${this.botName} HP:${status.health}/20 饱食:${status.food}/20 坐标:${status.position?.x},${status.position?.y},${status.position?.z} 模式:${status.mode}${bgHint}${swarmHint}${envHint}${hostilesHint}${placesHint}${learnedHint}${notesHint} 背包:${JSON.stringify(status.inventory)}]${chatSnippet} ${this.ownerName}说: ${userMessage}`;
+      const contextualInput = `[ID:${this.botName} HP:${status.health}/20 饱食:${status.food}/20 坐标:${status.position?.x},${status.position?.y},${status.position?.z} 模式:${status.mode}${bgHint}${swarmHint}${envHint}${hostilesHint}${lmHint}${learnedHint}${notesHint} 背包:${JSON.stringify(status.inventory)}]${chatSnippet} ${this.ownerName}说: ${userMessage}`;
 
-      // Strict append-only history: never slice or mutate earlier messages so KV prefix cache stays warm
       this.history.push({ role: 'user', content: contextualInput });
 
       await this._runLoop(controller, myTurn, onReply, onDone);
     } catch (err) {
-      // Roll back dangling unresponded user message if API failed on step 0
       if (this.history.length > 0 && this.history[this.history.length - 1].role === 'user') {
         this.history.pop();
       }
@@ -844,4 +834,4 @@ class AgentBrain {
   }
 }
 
-module.exports = { AgentBrain };
+module.exports = { AgentBrain, TOOL_DEFINITIONS };

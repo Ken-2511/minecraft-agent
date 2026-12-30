@@ -115,8 +115,8 @@ class SwarmManager {
         const brain = this.createWorkerBrain(workerName);
 
         const foodInterval = setInterval(async () => {
-          if (!controller || bot.food > 14) return;
-          await controller.eatFood().catch(() => {});
+          if (!controller) return;
+          await controller.tryAutoEat().catch(() => {});
         }, 5000);
 
         const worker = {

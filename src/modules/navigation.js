@@ -1,6 +1,8 @@
 const fs = require('fs');
 const path = require('path');
+const { Vec3 } = require('vec3');
 const { goals } = require('mineflayer-pathfinder');
+const { normPos, checkUnknownOpts, isOpenPortalBlock } = require('../utils');
 
 const WAYPOINTS_FILE = path.join(__dirname, '..', '..', 'waypoints.json');
 
@@ -34,7 +36,7 @@ module.exports = {
     return true;
   },
 
-  async gotoGoalOnce(goal, timeoutMs = 25000) {
+  async gotoGoalOnce(goal, timeoutMs = 20000) {
     this.bot.pathfinder.setMovements(this.movements);
     return new Promise((resolve, reject) => {
       let finished = false;
@@ -83,7 +85,7 @@ module.exports = {
     });
   },
 
-  async gotoGoal(goal, timeoutMs = 25000) {
+  async gotoGoal(goal, timeoutMs = 20000) {
     if (this.isOnLilyPad()) await this.escapeLilyPad();
     try {
       return await this.gotoGoalOnce(goal, timeoutMs);
@@ -96,20 +98,124 @@ module.exports = {
     }
   },
 
+  // Unified v2 goto: accepts {x,y,z}, {x,z}, [x,y,z], [x,z], entity obj, or 'owner'
+  async gotoTarget(target, opts = {}) {
+    checkUnknownOpts(opts, ['range', 'exact', 'timeoutMs'], 'api.goto');
+    const from = this.getFlooredPos();
+    if (this.cancelled) return { ok: false, reason: 'cancelled', from, to: from, dist: null };
+
+    let dest;
+    if (target === 'owner') {
+      const ownerEnt = this.getPlayerEntity(this.ownerName);
+      if (!ownerEnt) {
+        return {
+          ok: false,
+          reason: 'not_found',
+          hint: `附近找不到主人 ${this.ownerName}（太远或未加载）`,
+          from,
+          to: from,
+          dist: null,
+        };
+      }
+      dest = {
+        x: Math.floor(ownerEnt.position.x),
+        y: Math.floor(ownerEnt.position.y),
+        z: Math.floor(ownerEnt.position.z),
+      };
+    } else if (typeof target === 'string') {
+      throw new Error(`api.goto 不接受地标名字符串 "${target}"，请先用 const p = api.landmark("${target}") 再传 p（或传 'owner'）`);
+    } else if (target && typeof target === 'object' && target.id !== undefined && this.bot.entities[target.id]) {
+      const ep = this.bot.entities[target.id].position;
+      dest = { x: Math.floor(ep.x), y: Math.floor(ep.y), z: Math.floor(ep.z) };
+    } else {
+      dest = normPos(target, { allowXZ: true, label: 'target' });
+    }
+
+    const exact = Boolean(opts?.exact);
+    const range = exact ? 0.8 : Math.max(0.5, Number(opts?.range ?? 2));
+    const timeoutMs = Math.max(2000, Math.min(45000, Number(opts?.timeoutMs) || 20000));
+    const distOf = (p) => {
+      if (!p) return null;
+      return dest.xzOnly
+        ? Number(Math.hypot(p.x - dest.x, p.z - dest.z).toFixed(1))
+        : Number(Math.hypot(p.x - dest.x, p.y - dest.y, p.z - dest.z).toFixed(1));
+    };
+
+    // Standability precheck for tight / exact goals
+    if (!dest.xzOnly && (exact || range <= 1.2)) {
+      const feetBlk = this.bot.blockAt(new Vec3(dest.x, dest.y, dest.z));
+      const headBlk = this.bot.blockAt(new Vec3(dest.x, dest.y + 1, dest.z));
+      const floorBlk = this.bot.blockAt(new Vec3(dest.x, dest.y - 1, dest.z));
+      if (feetBlk && feetBlk.boundingBox === 'block' && !isOpenPortalBlock(feetBlk)) {
+        return { ok: false, reason: 'occupied', block: feetBlk.name, hint: `目标格被 ${feetBlk.name} 占用`, from, to: from, dist: distOf(from) };
+      }
+      if (headBlk && headBlk.boundingBox === 'block' && !isOpenPortalBlock(headBlk)) {
+        return { ok: false, reason: 'occupied', block: headBlk.name, hint: `目标格头顶被 ${headBlk.name} 挡住`, from, to: from, dist: distOf(from) };
+      }
+      if (exact && floorBlk && floorBlk.boundingBox !== 'block' && floorBlk.name !== 'water') {
+        return { ok: false, reason: 'no_support', below: floorBlk.name, hint: `目标格脚下是 ${floorBlk.name}，无法落脚`, from, to: from, dist: distOf(from) };
+      }
+    }
+
+    const deadline = Date.now() + timeoutMs;
+    try {
+      // Segmented approach for long-distance travel (> 60 blocks) to avoid unloaded-chunk path stalls
+      while (!this.cancelled && Date.now() < deadline) {
+        const cur = this.getFlooredPos();
+        if (!cur) break;
+        const horiz = Math.hypot(dest.x - cur.x, dest.z - cur.z);
+        const leftMs = Math.max(2000, deadline - Date.now());
+        if (horiz > 60) {
+          const step = 45 / horiz;
+          const midX = Math.floor(cur.x + (dest.x - cur.x) * step);
+          const midZ = Math.floor(cur.z + (dest.z - cur.z) * step);
+          await this.gotoGoal(new goals.GoalXZ(midX, midZ), Math.min(12000, leftMs));
+          continue;
+        }
+        const goal = dest.xzOnly
+          ? new goals.GoalXZ(dest.x, dest.z)
+          : new goals.GoalNear(dest.x, dest.y, dest.z, range);
+        await this.gotoGoal(goal, leftMs);
+        break;
+      }
+
+      const to = this.getFlooredPos();
+      const d = distOf(to);
+      if (this.cancelled) return { ok: false, reason: 'cancelled', from, to, dist: d };
+      const ok = d !== null && d <= Math.max(range + 1.1, dest.xzOnly ? 2.5 : range + 1.1);
+      return ok
+        ? { ok: true, from, to, dist: d }
+        : { ok: false, reason: 'timeout', hint: `未能到达目标（当前距离 ${d} 格）`, from, to, dist: d };
+    } catch (e) {
+      const to = this.getFlooredPos();
+      const msg = String(e?.message || e);
+      const reason = this.cancelled ? 'cancelled' : msg.includes('超时') ? 'timeout' : msg.includes('路线') ? 'no_path' : 'move_failed';
+      return {
+        ok: false,
+        reason,
+        hint: reason === 'no_path' ? '路径被围栏/门/沟壑挡住，请检查门是否打开或换个落脚点' : msg,
+        from,
+        to,
+        dist: distOf(to),
+      };
+    }
+  },
+
+  // Top-level quick tool helpers (only these manage top-level cancelCurrentTask)
   async comeToPlayer(playerName) {
     const targetName = playerName || this.ownerName;
     const entity = this.getPlayerEntity(targetName);
     if (!entity) {
-      return { ok: false, error: `附近找不到玩家 ${targetName}（可能距离太远或未加载）。` };
+      return { ok: false, reason: 'not_found', error: `附近找不到玩家 ${targetName}（可能距离太远或未加载）。` };
     }
     this.cancelCurrentTask();
     this.cancelled = false;
     this.mode = 'busy';
     try {
-      await this.gotoGoal(new goals.GoalNear(entity.position.x, entity.position.y, entity.position.z, 2), 30000);
-      return { ok: true, message: `已经跑到 ${targetName} 身边了。` };
-    } catch (e) {
-      return { ok: false, error: `跑向 ${targetName} 失败：${e.message}` };
+      const res = await this.gotoTarget(entity, { range: 2, timeoutMs: 30000 });
+      return res.ok
+        ? { ok: true, to: res.to, message: `已经跑到 ${targetName} 身边了。` }
+        : { ok: false, reason: res.reason, error: `跑向 ${targetName} 失败：${res.hint || res.reason}` };
     } finally {
       this.mode = 'idle';
     }
@@ -119,7 +225,7 @@ module.exports = {
     const targetName = playerName || this.ownerName;
     const entity = this.getPlayerEntity(targetName);
     if (!entity) {
-      return { ok: false, error: `附近看不到玩家 ${targetName}。` };
+      return { ok: false, reason: 'not_found', error: `附近看不到玩家 ${targetName}。` };
     }
     this.cancelCurrentTask();
     this.cancelled = false;
@@ -129,7 +235,8 @@ module.exports = {
     return { ok: true, message: `开始跟随 ${targetName}（保持约 ${distance} 格距离）。` };
   },
 
-  loadWaypoints() {
+  // Exact-match Landmarks (formerly Places — renamed to avoid clashing with api.place)
+  loadLandmarks() {
     try {
       if (fs.existsSync(WAYPOINTS_FILE)) {
         return JSON.parse(fs.readFileSync(WAYPOINTS_FILE, 'utf8'));
@@ -138,68 +245,85 @@ module.exports = {
     return {};
   },
 
-  saveWaypoints(wps) {
+  saveLandmarks(wps) {
     fs.writeFileSync(WAYPOINTS_FILE, JSON.stringify(wps, null, 2));
   },
 
-  rememberPlace(name, useOwnerPos = true) {
+  getLandmark(name) {
     const label = String(name || '').trim();
-    if (!label) return { ok: false, error: '请告诉我这个地点的名字，比如“家里”或“矿洞”。' };
-    const ownerEnt = useOwnerPos ? this.getPlayerEntity(this.ownerName) : null;
-    const pos = ownerEnt ? ownerEnt.position : this.bot.entity.position;
-    const coord = { x: Math.round(pos.x), y: Math.round(pos.y), z: Math.round(pos.z) };
-    const wps = this.loadWaypoints();
-    wps[label] = coord;
-    this.saveWaypoints(wps);
-    return { ok: true, message: `记住啦！“${label}”的坐标是 (${coord.x}, ${coord.y}, ${coord.z})。` };
+    if (!label) return null;
+    const wps = this.loadLandmarks();
+    if (!wps[label]) return null;
+    return { name: label, x: Math.floor(wps[label].x), y: Math.floor(wps[label].y), z: Math.floor(wps[label].z) };
   },
 
-  listPlaces() {
-    const wps = this.loadWaypoints();
+  rememberLandmark(name, useOwnerPos = true) {
+    const label = String(name || '').trim();
+    if (!label) return { ok: false, error: '请提供地标名称，比如“家里”或“矿洞”。' };
+    const ownerEnt = useOwnerPos ? this.getPlayerEntity(this.ownerName) : null;
+    const pos = ownerEnt ? ownerEnt.position : this.bot.entity.position;
+    const coord = { x: Math.floor(pos.x), y: Math.floor(pos.y), z: Math.floor(pos.z) };
+    const wps = this.loadLandmarks();
+    wps[label] = coord;
+    this.saveLandmarks(wps);
+    return { ok: true, landmark: { name: label, ...coord }, message: `记住地标「${label}」(${coord.x}, ${coord.y}, ${coord.z})。` };
+  },
+
+  listLandmarks() {
+    const wps = this.loadLandmarks();
     const entries = Object.entries(wps);
-    if (entries.length === 0) return { ok: true, places: {}, message: '猫猫还没记住任何地点呢。' };
-    const pos = this.bot.entity?.position;
+    if (entries.length === 0) return { ok: true, landmarks: {}, message: '目前还没有保存任何地标。' };
+    const pos = this.getFlooredPos();
     const desc = entries.map(([k, v]) => {
       const dist = pos ? Math.round(Math.hypot(pos.x - v.x, pos.y - v.y, pos.z - v.z)) : '?';
       return `${k}(${v.x},${v.y},${v.z}, 约${dist}格)`;
     }).join('、');
-    return { ok: true, places: wps, message: `已记住地点：${desc}` };
+    return { ok: true, landmarks: wps, message: `已保存地标：${desc}` };
   },
 
-  deletePlace(name) {
+  deleteLandmark(name) {
     const label = String(name || '').trim();
-    if (!label) return { ok: false, error: '请指定要删除的地标名称。' };
-    const wps = this.loadWaypoints();
-    const matchedKey = wps[label] ? label : Object.keys(wps).find((k) => k === label || k.includes(label) || label.includes(k));
-    if (!matchedKey) {
-      return { ok: false, error: `没有找到名叫“${label}”的地点（当前已记：${Object.keys(wps).join('、') || '无'}）。`, places: wps };
+    if (!label) return { ok: false, error: '请指定要删除的精确地标名称。' };
+    const wps = this.loadLandmarks();
+    if (!wps[label]) {
+      const all = Object.keys(wps);
+      return {
+        ok: false,
+        reason: 'not_found',
+        candidates: all,
+        error: `未找到名为「${label}」的地标（精确匹配；现有地标：${all.join('、') || '无'}）。`,
+      };
     }
-    delete wps[matchedKey];
-    this.saveWaypoints(wps);
+    delete wps[label];
+    this.saveLandmarks(wps);
     return {
       ok: true,
-      deleted: matchedKey,
-      places: wps,
-      message: `已忘掉地点“${matchedKey}”（剩余：${Object.keys(wps).join('、') || '无'}）。`,
+      deleted: label,
+      landmarks: wps,
+      message: `已删除地标「${label}」（剩余：${Object.keys(wps).join('、') || '无'}）。`,
     };
   },
 
-  async goToPlace(name) {
+  async goToLandmark(name) {
     const label = String(name || '').trim();
-    const wps = this.loadWaypoints();
-    const matchedKey = wps[label] ? label : Object.keys(wps).find((k) => k.includes(label) || label.includes(k));
-    if (!matchedKey) {
-      return { ok: false, error: `不记得“${label}”在哪，已记地点：${Object.keys(wps).join('、') || '无'}。` };
+    const lm = this.getLandmark(label);
+    if (!lm) {
+      const all = Object.keys(this.loadLandmarks());
+      return {
+        ok: false,
+        reason: 'not_found',
+        candidates: all,
+        error: `找不到地标「${label}」（现有地标：${all.join('、') || '无'}）。`,
+      };
     }
-    const target = wps[matchedKey];
     this.cancelCurrentTask();
     this.cancelled = false;
     this.mode = 'busy';
     try {
-      await this.gotoGoal(new goals.GoalNear(target.x, target.y, target.z, 2), 45000);
-      return { ok: true, message: `已经到达“${matchedKey}” (${target.x}, ${target.y}, ${target.z})！` };
-    } catch (e) {
-      return { ok: false, error: `跑去“${matchedKey}”途中受阻：${e.message}` };
+      const res = await this.gotoTarget(lm, { range: 2, timeoutMs: 45000 });
+      return res.ok
+        ? { ok: true, to: res.to, message: `已经到达地标「${lm.name}」(${lm.x}, ${lm.y}, ${lm.z})！` }
+        : { ok: false, reason: res.reason, error: `前往地标「${lm.name}」受阻：${res.hint || res.reason}` };
     } finally {
       this.mode = 'idle';
     }

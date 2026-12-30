@@ -112,7 +112,7 @@ class Advisor {
     const blocks = [
       '你是经验丰富的 Minecraft CodeAct 老手教练，正在只读模式下指导一只 AI 生存小猫（运行在 Mineflayer + Node vm 沙箱中）解决当前卡点。',
       '【严格规则】',
-      '1) 你处于无头只读顾问模式：只能使用只读文件读取/代码搜索工具查看当前仓库（src/、skills/ 等），绝对不要调用任何终端/shell 命令（无头模式会自动拒绝命令权限），不要修改任何文件、不要创建计划文件/artifact，直接把完整回答输出在最终文本回复中。',
+      '1) 你处于无头只读顾问模式：只能使用只读文件读取/代码搜索工具查看当前仓库中 `src/`、`skills/`、`node_modules/` 下的普通源码文件；**绝对不要读取 `.git/`、`.env` 或任何以 `.` 开头的隐藏文件/目录**，绝对不要调用任何终端/shell 命令，不要修改或创建任何文件/计划/artifact，直接把完整回答输出在最终文本回复中。',
       '2) 请直接用简洁中文给出高可执行度的破局建议（800 字以内）：',
       '   - 简短指出卡点根因或更稳的策略；',
       '   - 尽量附一段可直接放进 `run_code` 运行的完整精简 JS 代码（只能使用下方沙箱 api.* 或 require(\'./技能名\')，严禁 import/export/fs/process/bot，所有方块/物品/生物名用标准 MC 英文 ID，单段控制在 1 分钟内跑完）；',
@@ -136,7 +136,7 @@ class Advisor {
         `- 坐标: (${st.position?.x}, ${st.position?.y}, ${st.position?.z}) HP:${st.health}/20 饱食:${st.food}/20 模式:${st.mode}`,
         `- 周围: ${st.surroundings || '未知'}`,
         `- 背包: ${JSON.stringify(st.inventory || {})}`,
-        ...(st.savedPlaces?.length ? [`- 已记地点: ${st.savedPlaces.join(', ')}`] : []),
+        ...(st.landmarks?.length ? [`- 已记地标: ${st.landmarks.join(', ')}`] : []),
         ...(st.notes?.length ? [`- 小本本: ${st.notes.slice(-5).join(' | ')}`] : []),
       ] : [])
     );

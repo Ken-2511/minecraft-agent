@@ -2,7 +2,7 @@ const fs = require('fs');
 const path = require('path');
 const { Vec3 } = require('vec3');
 const { Movements } = require('mineflayer-pathfinder');
-const { HOSTILE_MOBS, isOpenPortalBlock } = require('./utils');
+const { HOSTILE_MOBS, PASSIVE_MOBS, isOpenPortalBlock } = require('./utils');
 const navigation = require('./modules/navigation');
 const interaction = require('./modules/interaction');
 const storage = require('./modules/storage');
@@ -26,7 +26,6 @@ function computeOpenPortalCenter(block, bx, by, bz) {
 }
 
 const NOTES_FILE = path.join(__dirname, '..', 'notes.json');
-const PASSIVE_MOBS = new Set(['cow', 'pig', 'sheep', 'chicken', 'rabbit', 'horse', 'villager', 'llama', 'trader_llama', 'wandering_trader', 'wolf', 'cat']);
 
 function chatSafe(bot, text) {
   if (!text) return;
@@ -46,13 +45,13 @@ class BotController {
     this.cancelled = false;
     this.taskToken = 0;
     this.bgTask = null;
-    this._preserveTask = false;
     this.mode = 'idle';
-    this.guardInterval = null;
     this.eatBusy = false;
+    this._activeAction = null;
+    this._eventSink = null;
+    this._lastHealth = typeof bot.health === 'number' ? bot.health : 20;
 
     const defaultMove = new Movements(bot, mcData);
-    // Walk safely without breaking farms/walls, stacking random pillars, or stepping on lily pads
     defaultMove.canDig = false;
     defaultMove.allow1by1towers = false;
     defaultMove.scafoldingBlocks = [];
@@ -60,7 +59,7 @@ class BotController {
       defaultMove.blocksToAvoid.add(mcData.blocksByName.lily_pad.id);
     }
 
-    // Treat already-open doors and fence gates as passable (prismarine-block keeps boundingBox='block' even when open=true)
+    // Treat already-open doors and fence gates as passable
     const origGetBlock = defaultMove.getBlock.bind(defaultMove);
     defaultMove.getBlock = (pos, dx, dy, dz) => {
       const b = origGetBlock(pos, dx, dy, dz);
@@ -72,8 +71,7 @@ class BotController {
       return b;
     };
 
-    // Fix mineflayer-pathfinder postProcessPath(), which calls getPositionOnTopOf(openDoor) and shifts
-    // waypoints +1 block upward onto the top edge of the open door leaf (e.g. y=65 instead of y=64).
+    // Fix mineflayer-pathfinder postProcessPath() shifting open-door waypoints +1 onto y+1
     const fixOpenDoorWaypoints = (nodes) => {
       if (!Array.isArray(nodes)) return;
       for (const node of nodes) {
@@ -112,26 +110,77 @@ class BotController {
       bot.on('path_update', (results) => {
         if (results?.path) fixOpenDoorWaypoints(results.path);
       });
+      bot.on('health', () => {
+        const cur = Number(bot.health ?? 20);
+        const delta = cur - this._lastHealth;
+        this._lastHealth = cur;
+        if (delta <= -1 && this._eventSink) {
+          this._eventSink({
+            type: 'hurt',
+            hp: Math.round(cur),
+            delta: Math.round(delta),
+            text: `受伤 ${Math.round(delta)}hp (剩余 ${Math.round(cur)}/20)`,
+          });
+        }
+      });
+      bot.on('death', () => {
+        const p = bot.entity?.position;
+        const at = p ? { x: Math.floor(p.x), y: Math.floor(p.y), z: Math.floor(p.z) } : null;
+        if (this._eventSink) {
+          this._eventSink({
+            type: 'death',
+            at,
+            text: at ? `角色死亡于 (${at.x},${at.y},${at.z})` : '角色死亡',
+          });
+        }
+      });
     }
 
     this.movements = defaultMove;
+    // Cap per-tick A* CPU slice to 10ms so concurrent swarm bots don't stall the 50ms Node physics tick
+    bot.pathfinder.tickTimeout = 10;
     bot.pathfinder.setMovements(defaultMove);
   }
 
-  cancelCurrentTask() {
-    if (!this._preserveTask) {
-      this.taskToken++;
-      this.bgTask = null;
+  get actionBusy() {
+    return Boolean(this._activeAction);
+  }
+
+  async runExclusive(actionName, fn) {
+    if (this._activeAction) {
+      throw new Error(`上一个动作 ${this._activeAction} 尚未完成（是不是漏写了 await？禁止并发调用世界动作）`);
     }
+    this._activeAction = actionName;
+    try {
+      return await fn();
+    } finally {
+      if (this._activeAction === actionName) this._activeAction = null;
+    }
+  }
+
+  async tryAutoEat() {
+    if (this._activeAction || this.eatBusy || this.mode === 'busy') return false;
+    if (typeof this.bot.food !== 'number' || this.bot.food > 14) return false;
+    this._activeAction = 'auto_eat';
+    try {
+      await this.eatFood();
+      return true;
+    } catch {
+      return false;
+    } finally {
+      if (this._activeAction === 'auto_eat') this._activeAction = null;
+    }
+  }
+
+  cancelCurrentTask() {
+    this.taskToken++;
+    this.bgTask = null;
     this.cancelled = true;
     this.mode = 'idle';
-    if (this.guardInterval) {
-      clearInterval(this.guardInterval);
-      this.guardInterval = null;
-    }
     try { this.bot.pathfinder.setGoal(null); } catch {}
     try { this.bot.pvp.stop(); } catch {}
     try { this.bot.stopDigging(); } catch {}
+    try { this.bot.clearControlStates(); } catch {}
   }
 
   stopAll() {
@@ -141,6 +190,11 @@ class BotController {
       ok: true,
       message: hadBg ? `已停止后台任务「${hadBg}」及当前所有动作。` : '已停止当前所有动作。',
     };
+  }
+
+  getFlooredPos() {
+    const p = this.bot.entity?.position;
+    return p ? { x: Math.floor(p.x), y: Math.floor(p.y), z: Math.floor(p.z) } : null;
   }
 
   loadNotes() {
@@ -177,7 +231,8 @@ class BotController {
       const n = Number(q) - 1;
       if (n >= 0 && n < notes.length) idx = n;
     } else {
-      idx = notes.findIndex((n) => n.includes(q));
+      idx = notes.findIndex((n) => n === q);
+      if (idx === -1) idx = notes.findIndex((n) => n.includes(q));
     }
     if (idx === -1) return { ok: false, error: `小本本里没找到匹配“${q}”的笔记。` };
     const [removed] = notes.splice(idx, 1);
@@ -242,11 +297,11 @@ class BotController {
       invSummary[item.name] = (invSummary[item.name] || 0) + item.count;
     }
     const nearbyPlayers = Object.values(this.bot.players)
-      .filter((p) => p.username !== this.bot.username && p.entity)
-      .map((p) => ({ name: p.username, distance: Math.round(p.entity.position.distanceTo(pos)) }));
+      .filter((p) => p.username !== this.bot.username && p.entity && pos)
+      .map((p) => ({ name: p.username, distance: Number(p.entity.position.distanceTo(pos).toFixed(1)) }));
     const nearbyHostiles = Object.values(this.bot.entities)
-      .filter((e) => e && e.position && HOSTILE_MOBS.has(e.name) && e.position.distanceTo(pos) <= 20)
-      .map((e) => ({ name: e.name, distance: Math.round(e.position.distanceTo(pos)) }))
+      .filter((e) => e && e.position && pos && HOSTILE_MOBS.has(e.name) && e.position.distanceTo(pos) <= 20)
+      .map((e) => ({ name: e.name, distance: Number(e.position.distanceTo(pos).toFixed(1)) }))
       .slice(0, 8);
 
     return {
@@ -255,13 +310,13 @@ class BotController {
       owner: this.ownerName,
       mode: this.bgTask ? `bg:${this.bgTask.name}` : this.mode,
       bgTask: this.getBgTaskSummary(),
-      health: Math.round(this.bot.health),
-      food: Math.round(this.bot.food),
-      position: pos ? { x: Math.round(pos.x), y: Math.round(pos.y), z: Math.round(pos.z) } : null,
+      health: Math.round(this.bot.health ?? 20),
+      food: Math.round(this.bot.food ?? 20),
+      position: this.getFlooredPos(),
       isDay: this.bot.time?.isDay ?? true,
       surroundings: this.getSurroundingsSummary(),
       inventory: invSummary,
-      savedPlaces: Object.keys(this.loadWaypoints()),
+      landmarks: Object.keys(this.loadLandmarks()),
       notes: this.loadNotes(),
       nearbyPlayers,
       nearbyHostiles,
