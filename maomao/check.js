@@ -43,7 +43,7 @@ async function rest() {
 }
 
 try { await rest(); } catch {}
-bot.tell('all', '还能动');
+bot.say('还能动');
 X
 cat > t/freeze.js <<'X'
 function spin() { for (;;) {} }
@@ -485,17 +485,17 @@ for (const [x, y, z, b] of ${JSON.stringify(lines)}) {
       await wakes('私聊小黑，小黑醒', () => boss.chat('/msg XiaoHei 悄悄话'), 'XiaoHei');
       await wakes('叫大家，都醒', () => boss.chat('大家 集合'), 'XiaoHei,XiaoJu');
       await wakes('别的玩家也能叫醒', () => guest.chat('小橘 你好'), 'XiaoJu');
-      await wakes('猫私聊猫，按昵称也行', () => ju.sh("tell 小黑 '来帮我'"), 'XiaoHei');
-      let r = await ju.sh("tell Boss 收完了; tell all '/kill Boss'; tell 你好; echo $?; tell Nobody 喂; echo $?; play -e 'bot.chat(\"hi\")'; play -e 'await bot.tell(\"Boss\", \"脚本里说的\")'; play -e 'await bot.waitForTicks(60)' & sleep 1; tell Boss 边干边说; wait");
-      await sleep(500);
+      await wakes('猫叫猫，按昵称也行', () => ju.sh("say '小黑 来帮我'"), 'XiaoHei');
+      let r = await ju.sh("say 收完了; say '/kill Boss'; say; echo $?; play -e 'bot.chat(\"hi\")'; play -e 'await bot.say(\"脚本里说的\")'; play -e 'await bot.waitForTicks(60)' & sleep 1; say 边干边说; wait");
+      await sleep(1500);
       const all = heard.join('|');
-      check('私聊、公屏、脚本里、干活时都能说', ['XiaoJu 私聊: 收完了', 'XiaoJu: ./kill Boss', 'XiaoJu 私聊: 脚本里说的', 'XiaoJu 私聊: 边干边说'].every((t) => all.includes(t)) && !all.includes('hi'), all + r.output);
-      check('没写收件人、不在线、bot.chat 都会报错', /用法[\s\S]*\n2\n[\s\S]*Nobody 不在线[\s\S]*\n1\n[\s\S]*bot\.chat 停用了/.test(r.output), r.output);
+      check('公屏、脚本里、干活时都能说', ['XiaoJu: 收完了', 'XiaoJu: ./kill Boss', 'XiaoJu: 脚本里说的', 'XiaoJu: 边干边说'].every((t) => all.includes(t)) && !all.includes('hi'), all + r.output);
+      check('没有内容、bot.chat 都会报错', /用法[\s\S]*2\n/.test(r.output) && /bot\.chat 停用了/.test(r.output), r.output);
       fs.writeFileSync(path.join(hei.run, 'told.json'), JSON.stringify(Array(45).fill(Date.now())));
       await hei.sh('pkill -f playd.js');
       await sleep(5000);
-      r = await hei.sh('for i in $(seq 16); do tell all $i & done; wait; tell all 再来; tell Boss 还行', { timeoutSec: 60 });
-      check('公屏也算额度，60 条用完只能私聊主人，一口气发很多也不会被踢', /还能给 Boss 以外发 0 条/.test(r.output) && /用完了，\d+ 分钟后恢复 1 条/.test(r.output) && /\n已送达\n/.test(r.output), r.output);
+      r = await hei.sh('for i in $(seq 16); do say 小橘 $i & done; wait; say 小橘 再来; say 还能说话', { timeoutSec: 60 });
+      check('叫伙伴 60 条用完就叫不了，别的话不限，一口气发很多也不会被踢', /还能发 0 条/.test(r.output) && /用完了，\d+ 分钟后恢复 1 条/.test(r.output) && /\n已发出\n/.test(r.output), r.output);
       r = await ju.sh("pwd; echo x > /home/xiaohei/a; echo '# 小橘' >> README.md; git commit -qam t; git push 2>&1");
       const mine = r.output;
       r = await hei.sh('git pull 2>&1; tail -1 README.md; git commit --amend -qm x; git push -f 2>&1');

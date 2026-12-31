@@ -1,0 +1,15 @@
+#!/usr/bin/env node
+// Say something in the game chat. Works while a script has the body.
+const net = require('net');
+const text = process.argv.slice(2).join(' ');
+if (!text.trim()) { console.error("用法: say '…'"); process.exit(2); }
+let buf = '';
+const socket = net.connect('/run/maomao/play.sock', () => socket.write(`${JSON.stringify({ say: text })}\n`));
+socket.on('data', (d) => { buf += d; });
+socket.on('error', () => {});
+socket.on('close', () => {
+  if (!buf) { console.error('没有发出去：bot 不在线，正在重新登录'); process.exit(3); }
+  const { ok, said } = JSON.parse(buf);
+  (ok ? console.log : console.error)(said);
+  process.exit(ok ? 0 : 1);
+});

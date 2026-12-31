@@ -170,42 +170,38 @@ for (const [event, isPrivate] of [['chat', false], ['whisper', true]]) {
   bot.on(event, (from, text) => { if (from !== bot.username) for (const send of ears) send({ from, text, private: isPrivate }); });
 }
 
-// The one way to speak: who should hear it is always said. An hourly allowance for everyone but the owner keeps cats
-// from chatting with each other forever; it survives a restart of this process
+// The one way to speak, always in public. An hourly allowance for messages that call another companion (naming one wakes
+// it) keeps them from chatting with each other forever; it survives a restart of this process
 const HOURLY = 60;
 const HOUR = 3600 * 1000;
 const TOLD = '/run/maomao/told.json';
 const MAX_LENGTH = 200;
-const OWNER = process.env.OWNER_NAME;
-const NICKNAMES = JSON.parse(process.env.CATS || '{}'); // login name → nickname
+const COMPANIONS = Object.entries(JSON.parse(process.env.CATS || '{}')).filter(([n]) => n !== process.env.CAT_NAME); // [login name, nickname]
+const CALLS = [...COMPANIONS.flat(), ...(COMPANIONS.length ? ['大家'] : [])].map((n) => n.toLowerCase());
 let told = [];
 try { told = JSON.parse(fs.readFileSync(TOLD, 'utf8')); } catch {}
 let nextAt = 0; // the server kicks whoever sends messages in a burst, so they go out a second apart
-async function tell(to, message) {
-  const wait = nextAt - Date.now();
-  nextAt = Math.max(nextAt, Date.now()) + 1000;
-  if (wait > 0) await new Promise((r) => setTimeout(r, wait));
-
+async function say(message) {
   const text = String(message).replace(/\s+/g, ' ').trim();
-  const no = (why) => ({ ok: false, said: `没有送达：${why}` });
-  const online = Object.keys(bot.players).filter((n) => n !== bot.username);
-  const login = Object.keys(NICKNAMES).find((n) => NICKNAMES[n] === to) || to;
-  const name = online.find((n) => n.toLowerCase() === String(login).toLowerCase());
+  const no = (why) => ({ ok: false, said: `没有发出去：${why}` });
   if (!text) return no('没有内容');
   if (text.length > MAX_LENGTH) return no(`这条有 ${text.length} 字，一条最多 ${MAX_LENGTH} 字`);
-  if (to !== 'all' && !name) return no(`${to} 不在线。在线的有 ${online.join('、') || '（没有别人）'}`);
+  const calling = CALLS.some((n) => text.toLowerCase().includes(n));
   told = told.filter((t) => Date.now() - t < HOUR);
-  const free = to !== 'all' && name === OWNER;
-  if (!free) {
-    if (told.length >= HOURLY) return no(`一小时最多给 ${OWNER} 以外发 ${HOURLY} 条，用完了，${Math.ceil((told[0] + HOUR - Date.now()) / 60000)} 分钟后恢复 1 条。私聊 ${OWNER} 不受限制`);
+  if (calling) {
+    if (told.length >= HOURLY) return no(`一小时最多发 ${HOURLY} 条叫到伙伴的话，用完了，${Math.ceil((told[0] + HOUR - Date.now()) / 60000)} 分钟后恢复 1 条。不提伙伴名字的话不受限制`);
     told.push(Date.now());
     fs.writeFileSync(TOLD, JSON.stringify(told));
   }
-  bot.chat(to === 'all' ? text.replace(/^\//, './') : `/msg ${name} ${text}`);
-  return { ok: true, said: free ? '已送达' : `已送达。这一小时还能给 ${OWNER} 以外发 ${HOURLY - told.length} 条` };
+  const left = HOURLY - told.length;
+  const wait = nextAt - Date.now();
+  nextAt = Math.max(nextAt, Date.now()) + 1000;
+  if (wait > 0) await new Promise((r) => setTimeout(r, wait));
+  bot.chat(text.replace(/^\//, './'));
+  return { ok: true, said: calling ? `已发出。这一小时还能发 ${left} 条叫到伙伴的话` : '已发出' };
 }
 bot.once('inject_allowed', () => {
-  bot.tell = async (to, text) => { const r = await tell(to, text); if (!r.ok) throw new Error(r.said); return r.said; };
+  bot.say = async (text) => { const r = await say(text); if (!r.ok) throw new Error(r.said); return r.said; };
 });
 
 function interruptCurrent(why) {
@@ -230,8 +226,8 @@ function serve() {
         return;
       }
       if (request.listen) return ears.add(send);
-      if (request.tell) {
-        send(await tell(request.tell.to, request.tell.text));
+      if (request.say) {
+        send(await say(request.say));
         return socket.end();
       }
       if (request.status) {

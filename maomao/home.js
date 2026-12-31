@@ -213,7 +213,7 @@ class Home {
   }
 
   // Speak in the game as the cat
-  tell(to, text) { return this._body({ tell: { to, text } }); }
+  say(text) { return this._body({ say: text }); }
 
   // onChat({ from, text, private }) for everything others say, from now on
   async listen(onChat) {

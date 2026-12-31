@@ -126,7 +126,7 @@ function createLease(realBot, { onCrash }) {
         const value = t[prop];
         if (typeof prop === 'symbol') return value;
         if (prefix === 'bot' && (prop === 'chat' || prop === 'whisper')) {
-          return () => { guard(); throw new Error(`bot.${prop} 停用了。说话用 tell 命令，脚本里用 await bot.tell('谁', '…')，公屏写 'all'`); };
+          return () => { guard(); throw new Error(`bot.${prop} 停用了。说话用 say 命令，脚本里用 await bot.say('…')`); };
         }
         if (prefix === 'bot' && PLUGIN_OBJECTS.has(prop) && value) {
           if (!cache.has(prop)) cache.set(prop, wrapObject(value, `bot.${prop}`));

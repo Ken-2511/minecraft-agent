@@ -23,7 +23,7 @@ async function bringUp(cats, { gamePort, owner, kinds = {}, folder = '', maxUsd 
     const log = (line) => console.log(`[${name}] ${line}`);
     await home.start(homes.filter((h) => h !== home));
     const brain = new Brain(home, {
-      budget: new Budget(maxUsd), owner, file: path.join(home.root, 'conversation.json'), say: (text) => home.tell(owner, text),
+      budget: new Budget(maxUsd), owner, file: path.join(home.root, 'conversation.json'), say: (text) => home.say(text),
       onStep: (command, result) => log(`$ ${command.replace(/\s+/g, ' ').slice(0, 200)}  → ${result.replace(/\s+/g, ' ').slice(-160)}`), ...rest,
     });
     const names = [name, cats[name], ...EVERYONE].filter(Boolean).map((n) => n.toLowerCase());
