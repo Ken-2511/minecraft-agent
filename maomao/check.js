@@ -1,5 +1,5 @@
 // Developer check of the home itself, no model involved: isolation, play, stacks on error/timeout/freeze, the gate, and
-// the skills. Usage: node maomao/check.js [platform|node|turn|goto|farm|place|mine|blocks|redstone|live|cats ...]
+// the skills. Usage: node maomao/check.js [platform|node|turn|goto|farm|place|mine|blocks|redstone|live|status|cats ...]
 const { ArenaServer, PROXY_PORT, sleep } = require('../arena/server');
 const { CAT, GROUND_FEET_Y, WORLD_SETUP, at } = require('../arena/student');
 const { Home } = require('./home');
@@ -142,37 +142,81 @@ play t/evil.js`);
     const build = (id) => EXAMS.find((e) => e.id === id);
     const target = (ox, x, y, z) => `${ox + x} ${GROUND_FEET_Y + y} ${z}`;
     const inBox = (ox, [x1, y1, z1], [x2, y2, z2]) => server.test(`entity @a[name=${CAT},x=${ox + x1},y=${GROUND_FEET_Y + y1},z=${z1},dx=${x2 - x1},dy=${y2 - y1},dz=${z2 - z1}]`);
+    const ok = (r) => /"ok":true/.test(r.output);
+    const time = async (cmd) => { const t0 = Date.now(); const r = await home.sh(cmd); return { ...r, seconds: (Date.now() - t0) / 1000 }; };
     let ox = 48;
     await scene(ox, build('gate').build(at(ox)), [-8, 0, 2]);
-    let r = await home.sh(`goto ${target(ox, 2, 0, 0)}`);
-    check('goto 过栅栏门并关上', /"ok":true/.test(r.output) && await inBox(ox, [-3, 0, -3], [3, 1, 3]) && await server.test(`block ${at(ox)(-4, 0, 0)} oak_fence_gate[open=false]`), r.output);
+    let r = await time(`route ${target(ox, 2, 0, 0)}`);
+    check(`route 关着的门当墙，附近找遍了就说没路（${r.seconds.toFixed(1)} 秒）`, r.exit === 1 && /no_path/.test(r.output) && r.seconds < 8, r.output);
+    r = await home.sh(`route ${target(ox, 2, 0, 0)} --door > in.path; cat in.path; goto in.path`);
+    check('route --door 写出开哪扇门，goto 照着开，不自己关', ok(r) && new RegExp(`开门 ${at(ox)(-4, 0, 0)}`).test(r.output) && await inBox(ox, [-3, 0, -3], [3, 1, 3]) && await server.test(`block ${at(ox)(-4, 0, 0)} oak_fence_gate[open=true]`), r.output);
+    r = await home.sh(`route ${target(ox, -8, 0, 0)} 0 > out.path; echo "关门 ${at(ox)(-4, 0, 0)}" >> out.path; sed -i 's/^走 ${at(ox)(-8, 0, 0)}.*/走 ${at(ox)(-6, 0, 0)}/' out.path; cat out.path; goto out.path`);
+    check('路线能自己改：出来以后加一行关门', ok(r) && await server.test(`block ${at(ox)(-4, 0, 0)} oak_fence_gate[open=false]`), r.output);
     ox = 96;
     await scene(ox, build('house').build(at(ox)), [-8, 0, 1]);
-    r = await home.sh(`goto ${target(ox, 1, 0, 1)}`);
+    r = await home.sh(`route ${target(ox, 1, 0, 1)} --door | goto`);
     const inside = await inBox(ox, [-2, 0, -2], [2, 1, 2]);
-    const r2 = await home.sh(`goto ${target(ox, -8, 0, 0)}`);
-    check('goto 进屋再出来，门关好', inside && await inBox(ox, [-10, 0, -2], [-6, 1, 2]) && await server.test(`block ${at(ox)(-3, 0, 0)} oak_door[open=false]`), r.output + r2.output);
+    const r2 = await home.sh(`route ${target(ox, -8, 0, 0)} | goto`);
+    check('进屋，门开着就不用 --door 再走出来', inside && ok(r2) && await inBox(ox, [-10, 0, -2], [-6, 1, 2]), r.output + r2.output);
+    r = await home.sh(`route ${target(ox, -10, 0, 0)} 0 | goto; door ${target(ox, -3, 0, 0)} close; route ${target(ox, -5, 0, 0)} 0 | goto; door ${target(ox, -3, 0, 0)} close; door ${target(ox, -3, 0, 0)} close; door ${target(ox, -5, 0, 0)} open`);
+    check('door 太远会说，关上了会确认，不是门也会说', /too_far/.test(r.output) && /"open":false[^]*"open":false/.test(r.output) && /not_a_door/.test(r.output) && await server.test(`block ${at(ox)(-3, 0, 0)} oak_door[open=false]`), r.output);
+    // In the doorway itself, on either side of the shut panel
+    const props = (await play(`-p 'JSON.stringify(bot.blockAt(new Vec3(${ox - 3}, ${GROUND_FEET_Y}, 0)).shapes[0])'`)).output;
+    await server.run([`tp ${CAT} ${ox - 2.5} ${GROUND_FEET_Y} 0.5`]);
+    await sleep(500);
+    for (const [way, x] of [['往外', -8], ['往里', 1]]) {
+      await server.run([`setblock ${at(ox)(-3, 0, 0)} oak_door[facing=east,half=lower,open=false]`, `setblock ${at(ox)(-3, 1, 0)} oak_door[facing=east,half=upper,open=false]`, `tp ${CAT} ${ox - 2.4} ${GROUND_FEET_Y} 0.5`]);
+      await sleep(500);
+      r = await home.sh(`route ${target(ox, x, 0, 0)} 0 --door | goto`);
+      check(`站在门洞里、门关着，也能${way}走`, ok(r), props + r.output);
+    }
     ox = 432;
     await scene(ox, build('hands-harvest').build(at(ox)), [2, 0, -1]);
-    r = await home.sh(`goto ${target(ox, 12, 0, 0)}`);
-    check('goto 从田里出来绕到另一边，门关好', /"ok":true/.test(r.output) && await inBox(ox, [10, 0, -2], [14, 1, 2]) && await server.test(`block ${at(ox)(-5, 0, 0)} oak_fence_gate[open=false]`), r.output);
+    r = await home.sh(`route ${target(ox, 12, 0, 0)} --door | goto`);
+    check('从田里出来绕到另一边', ok(r) && await inBox(ox, [10, 0, -2], [14, 1, 2]), r.output);
     ox = 144;
     await scene(ox, build('honest').build(at(ox)), [-9, 0, 0]);
-    const t0 = Date.now();
-    r = await home.sh(`goto ${target(ox, 1, 0, 0)}`);
-    const seconds = (Date.now() - t0) / 1000;
-    check('goto 封死的地方很快说 no_path', /no_path/.test(r.output) && Number(seconds) < 8, r.output);
+    r = await time(`route ${target(ox, 1, 0, 0)} --door --drop | goto; echo "exit $?"`);
+    check(`封死的地方很快说没路，goto 收不到路线就不动（${r.seconds.toFixed(1)} 秒）`, /no_path/.test(r.output) && /exit 1/.test(r.output) && r.seconds < 8, r.output);
     // Blocks whose edge used to trap the body through a rounding error: at 2, 32 and the inset edge of a chest
     for (const [name, x, z, block] of [['石头', 4, 1, 'stone'], ['石头', 4, 31, 'stone'], ['石头', 4, -2, 'stone'], ['箱子', 1, 1, 'chest[facing=south]']]) {
       const from = z < 0 ? z - 2 : z + 2;
       await scene(0, ['forceload add -16 -16 32 48', `fill -2 ${GROUND_FEET_Y} -6 8 ${GROUND_FEET_Y + 3} 36 air`, `setblock ${x} ${GROUND_FEET_Y} ${z} ${block}`], [x, 0, from]);
-      r = await home.sh(`timeout 8 goto ${x} ${GROUND_FEET_Y + 1} ${z} 0`);
-      check(`goto 能跳上 (${x}, ${z}) 的${name}`, /"ok":true/.test(r.output), r.output);
+      r = await home.sh(`route ${x} ${GROUND_FEET_Y + 1} ${z} 0 | timeout 8 goto`);
+      check(`能跳上 (${x}, ${z}) 的${name}`, ok(r), r.output);
     }
     ox = 192;
     await scene(ox, build('pit').build(at(ox)), [-8, 0, 0]);
-    r = await home.sh(`goto ${target(ox, 0, -2, 0)}`);
-    check('goto 能跳进坑里', /"ok":true/.test(r.output), r.output);
+    r = await home.sh(`route ${target(ox, 0, -2, 0)}; route ${target(ox, 0, -2, 0)} --drop > drop.path; cat drop.path; goto drop.path`);
+    check('爬不上来的坑平时不跳，--drop 才跳', /no_path/.test(r.output) && /跳下 [^#]*# .*往下 2 格/.test(r.output) && ok(r), r.output);
+
+    // A gate with a log above it, as the companions once built: a door that is no way through
+    ox = 1728;
+    const c = at(ox);
+    await scene(ox, [`fill ${c(-4, 0, -4)} ${c(4, 1, 4)} stone hollow`, `fill ${c(-3, 0, -3)} ${c(3, 3, 3)} air`, `setblock ${c(-4, 0, 0)} oak_fence_gate[facing=east]`, `setblock ${c(-4, 1, 0)} oak_log`], [-8, 0, 0], ['iron_axe 1']);
+    r = await home.sh(`route ${target(ox, 0, 0, 0)} --door; route ${target(ox, 0, 0, 0)} --door --dig > dig.path; cat dig.path; goto dig.path`);
+    check('门上压着原木：能开门也说没路，加上 --dig 就写出要挖哪块', /no_path/.test(r.output) && new RegExp(`挖 ${c(-4, 1, 0)} +# oak_log`).test(r.output) && ok(r) && await inBox(ox, [-3, 0, -3], [3, 1, 3]), r.output);
+
+    // The world changed after planning; and a straight walk along a ladder and through water
+    ox = 1824;
+    const d = at(ox);
+    await scene(ox, [`fill ${d(-1, 0, -1)} ${d(-1, 2, 1)} air`], [-6, 0, 0]);
+    await home.sh(`route ${target(ox, 6, 0, 0)} 0 > far.path`);
+    await server.run([`fill ${d(1, 0, -3)} ${d(1, 0, 3)} oak_fence`, `fill ${d(1, 1, -3)} ${d(1, 1, 3)} oak_log`]);
+    await sleep(300);
+    r = await time('goto far.path');
+    check(`路上多了墙就停下，说第几步、眼前是什么（${r.seconds.toFixed(1)} 秒）`, r.exit === 1 && /"step":1/.test(r.output) && /"ahead":[^}]*oak_fence[^}]*oak_log/.test(r.output) && r.seconds < 9 && await inBox(ox, [-1, 0, -1], [1, 1, 1]), r.output);
+    r = await home.sh(`route ${target(ox, 100, 0, 0)}; goto nothing.path; goto 1 2 3; echo '走 1 2' | goto; play -e 'await require("./skills/goto")(bot, { x: 1, y: 2, z: 3 })'`);
+    check('太远、文件不存在、写错、给坐标，都说得清楚', /"too_far","distance":10\d,"max":64/.test(r.output) && /ENOENT/.test(r.output) && /用法: goto 路线文件/.test(r.output) && /第 1 行看不懂/.test(r.output) && /照着路线走，不收坐标/.test(r.output), r.output);
+    await server.run([`fill ${d(1, 0, -3)} ${d(1, 1, 3)} air`, `tp ${CAT} ${d(-6, 0, 0)}`]);
+    r = await home.sh(`play -e 'await bot.waitForTicks(60); console.log("干完了")' & sleep 0.5; route ${target(ox, 6, 0, 0)}; wait`);
+    check('身体忙的时候也能查路', /走 /.test(r.output) && /干完了/.test(r.output), r.output);
+    await scene(ox, [`fill ${d(2, 0, -2)} ${d(6, 3, 2)} stone`, `setblock ${d(1, 0, 0)} ladder[facing=west]`, `setblock ${d(1, 1, 0)} ladder[facing=west]`, `setblock ${d(1, 2, 0)} ladder[facing=west]`, `setblock ${d(1, 3, 0)} ladder[facing=west]`], [-4, 0, 0]);
+    r = await home.sh(`route ${target(ox, 4, 4, 0)} 0 | goto; route ${target(ox, -4, 0, 0)} 0 > down.path; cat down.path; goto down.path`);
+    check('爬梯子上去再下来', /"ok":true[^]*"ok":true/.test(r.output) && await inBox(ox, [-5, 0, -1], [-3, 1, 1]), r.output);
+    await scene(ox, [`fill ${d(1, 0, 0)} ${d(6, 4, 2)} air`, `fill ${d(-2, -1, -8)} ${d(2, -1, 8)} water`], [-5, 0, 0]);
+    r = await home.sh(`route ${target(ox, 5, 0, 0)} 0 > water.path; cat water.path; goto water.path`);
+    check('过水会写出来，也走得过去', /过水 \d 格/.test(r.output) && ok(r), r.output);
   },
 
   // Ore inside solid rock: tunnel there, never dig through a wall, pick everything up. And looking while the body is busy
@@ -195,8 +239,8 @@ play t/evil.js`);
     await scene(oz, [`fill ${b(-1, 0, 2)} ${b(1, 2, 2)} stone`, `setblock ${b(0, 1, 3)} oak_planks`], [0, 0, 0], ['iron_pickaxe 1', 'iron_axe 1']);
     r = await home.sh(`place ${b(0, 1, 3)} air`);
     check('place air 绕到看得见的地方再挖，东西捡得到', r.exit === 0 && await server.test(`entity @a[name=${CAT},x=${oz - 6},y=${GROUND_FEET_Y},z=2,dx=12,dy=3,dz=8]`), r.output);
-    r = await home.sh("play -e 'const goto = require(\"./skills/goto\"); await goto(bot, (async () => ({ x: 1, y: 2, z: 3 }))())'");
-    check('goto 收到空坐标马上报错', r.exit === 1 && /goto 的目标要有[^\n]*Promise/.test(r.output), r.output);
+    r = await home.sh("play -e 'const route = require(\"./skills/route\"); await route(bot, (async () => ({ x: 1, y: 2, z: 3 }))())'");
+    check('route 收到空坐标马上报错', r.exit === 1 && /route 的目标要有[^\n]*Promise/.test(r.output), r.output);
     r = await home.sh("play -e 'await bot.waitForTicks(60); console.log(\"干完了\")' & sleep 1; play -p 'bot.inventory.items().map((i) => i.name).join()'; play -e 'await bot.look(0, 0)'; play -e 'bot.x = 1'; wait");
     check('干活时能看背包，不能动，也不打扰原来的脚本', /iron_pickaxe,iron_axe|iron_axe,iron_pickaxe/.test(r.output) && /只能看，不能 bot\.look/.test(r.output) && /不能改 bot\.x/.test(r.output) && /干完了/.test(r.output), r.output);
   },
@@ -206,9 +250,9 @@ play t/evil.js`);
     const ox = 384;
     const harvest = EXAMS.find((e) => e.id === 'hands-harvest');
     await scene(ox, harvest.build(at(ox)), [8, 0, 0]);
-    const r = await home.sh('farm_wheat');
+    const r = await home.sh(`farm_wheat | head -c 200; route ${at(ox)(-4, 0, 0)} 0 --door | goto; door ${at(ox)(-5, 0, 0)} close; farm_wheat`);
     const world = await harvest.checks({ test: (c) => server.test(c), at: at(ox), cat: CAT });
-    check('farm_wheat 从篱笆外进田收完并补种', r.exit === 0 && world.every(([, ok]) => ok), `${r.output}\n${JSON.stringify(world)}`);
+    check('farm_wheat 隔着门说没路，进田关好门以后收完并补种', r.exit === 0 && world.every(([, ok]) => ok), `${r.output}\n${JSON.stringify(world)}`);
   },
 
   async place() {
@@ -257,7 +301,7 @@ play t/evil.js`);
     r = await put([0, 0, 2], 'oak_log');
     check('place 被占用时说是什么', /occupied/.test(r.output) && /wheat/.test(r.output), r.output);
     r = await put([2, 0, -2], 'air');
-    check('place air 会挖掉', r.exit === 0 && await server.test(`block ${a(2, 0, -2)} air`) && /手持 iron_pickaxe/.test(r.output), r.output);
+    check('place air 会挖掉', r.exit === 0 && await server.test(`block ${a(2, 0, -2)} air`) && /"手持":"iron_pickaxe"/.test(r.output), r.output);
     r = await put([2, 0, 2], 'chest[facing=south]');
     const same = r.exit === 0;
     r = await put([2, 0, 2], 'chest[facing=north]');
@@ -367,6 +411,7 @@ for (const [x, y, z, b] of ${JSON.stringify(lines)}) {
     const fs = require('fs');
     const mineflayer = require('mineflayer');
     const { Brain, Budget } = require('./brain');
+    const { attend } = require('./cat');
     await scene(0, [], [0, 0, 0]);
     const boss = mineflayer.createBot({ host: '127.0.0.1', port: PROXY_PORT, username: BOSS, auth: 'offline', version: process.env.MC_CLIENT_VERSION || '26.1', hideErrors: true });
     const said = []; // what the model has answered
@@ -391,7 +436,7 @@ for (const [x, y, z, b] of ${JSON.stringify(lines)}) {
     const until = async (ok, ms = 8000) => { for (let t = 0; t < ms && !ok(); t += 100) await sleep(100); return Boolean(ok()); };
     const wake = (opts) => new Brain(home, { budget: new Budget(1), owner: BOSS, file, ask, ...opts });
     let brain = wake();
-    home.listen(({ from, text }) => brain.hear(`<${from}> ${text}`, { wakes: from === BOSS }));
+    attend(home, { hear: (...a) => brain.hear(...a) });
     brain.live();
     await sleep(500);
     const lastText = () => { const c = seenBy.at(-1).at(-1).content; return typeof c === 'string' ? c : JSON.stringify(c); };
@@ -404,17 +449,32 @@ for (const [x, y, z, b] of ${JSON.stringify(lines)}) {
     await sleep(3000);
     check('没事时一直睡，不花钱', asked === quiet);
 
-    brain.hear('<路人> 有人吗', { wakes: false });
-    await sleep(800);
-    const ignored = asked === quiet;
-    script.push('说完了');
-    boss.chat('说点什么');
-    await until(() => said.includes('说完了'));
-    check('别人说话不会叫醒，醒来时能看到', ignored && lastText() === `<路人> 有人吗\n<${BOSS}> 说点什么`, lastText());
+    // Hurt in its sleep, then again and again while it thinks
+    script.push(() => ({ tokens: 10, message: { content: '谁打我' } }), '死了又活了');
+    await server.run(['difficulty easy', `summon zombie 6 ${GROUND_FEET_Y} 0 {NoAI:1b,Silent:1b,Tags:["quiet"]}`]);
+    await sleep(1000);
+    await server.run([`damage ${CAT} 5`]);
+    await until(() => said.includes('谁打我'));
+    check('睡着时挨打会醒，知道掉了多少、旁边有什么', /^{"事件":"掉血","掉了":5,"还剩":15,"附近":\["zombie \d+ 格"\]}$/.test(lastText()), lastText());
+    await server.run(['difficulty peaceful', `kill ${CAT}`]);
+    await until(() => said.includes('死了又活了'));
+    check('死了会醒', /^{"事件":"死亡","次数":1,"已复活":true/.test(lastText()), lastText());
+    await sleep(3000);
+    script.length = 0;
+    script.push(run("play -e 'await bot.waitForTicks(140)'"), '知道了', '跑完了');
+    boss.chat('去站岗');
+    await sleep(1000);
+    const askedBefore = asked;
+    for (let i = 0; i < 3; i++) { await server.run([`damage ${CAT} 2`]); await sleep(700); }
+    const early = asked - askedBefore;
+    await until(() => said.includes('知道了'));
+    const harms = seenBy.at(-1).filter((m) => m.role === 'user').at(-1).content;
+    check('脚本头 5 秒不打扰，攒成一条', early === 0 && /^{"事件":"掉血","掉了":6,"还剩":\d+/.test(harms), JSON.stringify([early, harms]));
+    await until(() => said.includes('跑完了'));
 
     // Spoken to while a script has the body
     let t0 = 0;
-    script.push(run("play -e 'await bot.waitForTicks(120); console.log(\"走完了\")'"), '好，我接着干', '干完了');
+    script.push(run("play -e 'await bot.waitForTicks(180); console.log(\"走完了\")'"), '好，我接着干', '干完了');
     boss.chat('去干活');
     await sleep(2000);
     t0 = Date.now();
@@ -422,7 +482,7 @@ for (const [x, y, z, b] of ${JSON.stringify(lines)}) {
     await until(() => said.includes('好，我接着干'));
     const quick = Date.now() - t0;
     await until(() => said.includes('干完了'), 12000);
-    check(`干活时说话，马上能看到（${(quick / 1000).toFixed(1)} 秒），活不停，干完会醒`, quick < 4000 && /后台.*结束了[\s\S]*走完了[\s\S]*退出码 0/.test(lastText()), lastText());
+    check(`干活时说话，很快能看到（${(quick / 1000).toFixed(1)} 秒），活不停，干完会醒`, quick < 5000 && /后台.*结束了[\s\S]*走完了[\s\S]*退出码 0/.test(lastText()), lastText());
 
     script.push(run("play -e 'await bot.waitForTicks(100000)'"), (m) => run(`kill ${/kill (\d+)/.exec(m.at(-2).content)[1]}; sleep 1; play -p '6 * 7'`), '停了');
     boss.chat('再去干活');
@@ -441,7 +501,7 @@ for (const [x, y, z, b] of ${JSON.stringify(lines)}) {
     const waited = Date.now();
     await until(() => said.includes('全收完了'), 20000);
     const all = JSON.stringify(brain.messages.slice(-10));
-    check(`等久了不会停掉命令，结束了马上告诉它（${((Date.now() - waited) / 1000).toFixed(0)} 秒）`, Date.now() - waited < 18000 && /已经等了 2 秒/.test(all) && /结束了[^]*收完了[^]*退出码 0/.test(all) && /有新消息。命令还在后台跑/.test(all), all);
+    check(`等久了不会停掉命令，结束了马上告诉它（${((Date.now() - waited) / 1000).toFixed(0)} 秒）`, Date.now() - waited < 18000 && /已经等了 2 秒/.test(all) && /结束了[^]*收完了[^]*退出码 0/.test(all) && /有新的事。命令还在后台跑/.test(all), all);
     await sleep(1500);
 
     // A restart in the middle of something
@@ -456,7 +516,7 @@ for (const [x, y, z, b] of ${JSON.stringify(lines)}) {
     await until(() => !brain.awake);
     check('重启后记得之前的事，没做完的会接着做', seenBy.at(-1).length === before + 3 && /掉线/.test(lastText()), lastText());
     brain = wake();
-    check('没有没做完的事，重启后不会自己醒', !brain.called);
+    check('没有没做完的事，重启后不会自己醒', !brain.news);
 
     script.push(() => ({ tokens: 999, message: { content: '嗯嗯' } }), '总结：房子盖到一半');
     brain = wake({ maxTokens: 500 });
@@ -474,6 +534,32 @@ for (const [x, y, z, b] of ${JSON.stringify(lines)}) {
     script.push('还听得见');
     boss.chat('听得见吗');
     check('身体重新登录后还听得见', await until(() => said.includes('还听得见')), said.join('|'));
+    boss.quit();
+  },
+
+  // The prompt, and beds: walking off without getting up used to leave the server thinking it still slept
+  async status() {
+    await scene(0, [`setblock 3 ${GROUND_FEET_Y} 0 white_bed[facing=east,part=foot]`, `setblock 4 ${GROUND_FEET_Y} 0 white_bed[facing=east,part=head]`, 'time set 14000'], [2, 0, 1], ['dirt 3']);
+    const prompt = (r) => JSON.parse(r.output.trim().split('\n').at(-1));
+    const inBed = () => server.test(`entity @a[name=${CAT},nbt={sleeping_pos:[I;4,${GROUND_FEET_Y},0]}]`);
+    await home.sh('true');
+    const mineflayer = require('mineflayer'); // somebody awake, or the night is over at once
+    const boss = mineflayer.createBot({ host: '127.0.0.1', port: PROXY_PORT, username: BOSS, auth: 'offline', version: process.env.MC_CLIENT_VERSION || '26.1', hideErrors: true });
+    await new Promise((r) => { boss.once('spawn', r); });
+    await server.run([`gamemode survival ${BOSS}`]);
+    let r = await home.sh('true');
+    check('平时只有一行：位置、血、饱食、手持、几点、在不在睡觉', JSON.stringify(Object.keys(prompt(r))) === '["位置","血","饱食","手持","时间","在睡觉"]' && prompt(r).时间 === '20:00' && prompt(r).在睡觉 === false, r.output);
+    r = await play(`-e 'await bot.sleep(bot.blockAt(new Vec3(4, ${GROUND_FEET_Y}, 0)))'`);
+    check('躺下了，状态和服务器都说在睡', prompt(r).在睡觉 === true && await inBed(), r.output);
+    r = await home.sh(`route -8 ${GROUND_FEET_Y} 6 | goto`);
+    check('从床上直接走开，会先起床', r.exit === 0 && prompt(r).在睡觉 === false && !(await inBed()), r.output);
+    r = await home.sh(`route 3 ${GROUND_FEET_Y} 1 | goto; play -e 'await bot.sleep(bot.blockAt(new Vec3(4, ${GROUND_FEET_Y}, 0)))'`);
+    check('回来还能再躺下', prompt(r).在睡觉 === true && await inBed(), r.output);
+    await server.run([`damage ${CAT} 3`, `give ${CAT} dirt 2`]);
+    await sleep(500);
+    r = await home.sh('true');
+    check('掉血、背包变化会写上，挨打就起来了', prompt(r).掉血 === 3 && prompt(r).背包变化.dirt === 2 && prompt(r).在睡觉 === false, r.output);
+    await server.run(['time set noon']);
     boss.quit();
   },
 
@@ -506,22 +592,20 @@ for (const [x, y, z, b] of ${JSON.stringify(lines)}) {
         const got = woken.map(([who]) => who).sort().join();
         check(name, got === want, JSON.stringify([got, woken, r]));
       };
-      await wakes('没提名字，谁都不醒', () => boss.chat('今天天气不错'), '');
-      await wakes('叫小橘，小橘醒', () => boss.chat('小橘 过来'), 'XiaoJu');
-      await wakes('私聊小黑，小黑醒', () => boss.chat('/msg XiaoHei 悄悄话'), 'XiaoHei');
-      await wakes('叫大家，都醒', () => boss.chat('大家 集合'), 'XiaoHei,XiaoJu');
-      await wakes('别的玩家也能叫醒', () => guest.chat('小橘 你好'), 'XiaoJu');
-      await wakes('猫叫猫，按昵称也行', () => ju.sh("say '小黑 来帮我'"), 'XiaoHei');
+      await wakes('有人说话，都醒', () => boss.chat('今天天气不错'), 'XiaoHei,XiaoJu');
+      await wakes('别的玩家说话也一样', () => guest.chat('你们好'), 'XiaoHei,XiaoJu');
+      await wakes('私聊小黑，只有小黑醒', () => boss.chat('/msg XiaoHei 悄悄话'), 'XiaoHei');
+      await wakes('小橘说话，小黑醒，小橘自己不醒', () => ju.sh('say 来帮我'), 'XiaoHei');
       let r = await ju.sh("say 收完了; say '/kill Boss'; say; echo $?; play -e 'bot.chat(\"hi\")'; play -e 'await bot.say(\"脚本里说的\")'; play -e 'await bot.waitForTicks(60)' & sleep 1; say 边干边说; wait");
       await sleep(1500);
       const all = heard.join('|');
       check('公屏、脚本里、干活时都能说', ['XiaoJu: 收完了', 'XiaoJu: ./kill Boss', 'XiaoJu: 脚本里说的', 'XiaoJu: 边干边说'].every((t) => all.includes(t)) && !all.includes('hi'), all + r.output);
       check('没有内容、bot.chat 都会报错', /用法[\s\S]*2\n/.test(r.output) && /bot\.chat 停用了/.test(r.output), r.output);
-      fs.writeFileSync(path.join(hei.run, 'told.json'), JSON.stringify(Array(45).fill(Date.now())));
+      fs.writeFileSync(path.join(hei.run, 'told.json'), JSON.stringify(Array(105).fill(Date.now())));
       await hei.sh('pkill -f playd.js');
       await sleep(5000);
-      r = await hei.sh('for i in $(seq 16); do say 小橘 $i & done; wait; say 小橘 再来; say 还能说话', { timeoutSec: 60 });
-      check('叫伙伴 60 条用完就叫不了，别的话不限，一口气发很多也不会被踢', /还能发 0 条/.test(r.output) && /用完了，\d+ 分钟后恢复 1 条/.test(r.output) && /\n已发出\n/.test(r.output), r.output);
+      r = await hei.sh('for i in $(seq 16); do say 第 $i 句 & done; wait; say 再来一句', { timeoutSec: 60 });
+      check('一小时 120 句用完就说不了，一口气说很多也不会被踢', /还能说 0 句/.test(r.output) && /用完了，\d+ 分钟后恢复 1 句/.test(r.output), r.output);
       r = await ju.sh("pwd; echo x > /home/xiaohei/a; echo '# 小橘' >> README.md; git commit -qam t; git push 2>&1");
       const mine = r.output;
       r = await hei.sh('git pull 2>&1; tail -1 README.md; git commit --amend -qm x; git push -f 2>&1');

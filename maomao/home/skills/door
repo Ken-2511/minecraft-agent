@@ -1,0 +1,38 @@
+#!/usr/bin/env play
+// 开门、关门（木门、栅栏门），做完看一眼是不是真的成了。要站在 4 格以内，不会自己走过去。
+//
+//   door x y z open|close
+//   await door(bot, {x, y, z}, 'close')
+//   → {ok: true, door: 'oak_door', open: false}      本来就是这样，也算 ok
+//   → {ok: false, reason: 'not_a_door' | 'too_far' | 'needs_redstone' | 'rejected', …}
+const { Vec3 } = require('vec3');
+const { isDoor, isOpen, byHand } = require('./lib/walking');
+
+async function door(bot, pos, want) {
+  if (!['open', 'close'].includes(want)) throw new TypeError(`door 要写 open 或 close，收到的是 ${want}`);
+  const cell = new Vec3(Math.floor(pos.x), Math.floor(pos.y), Math.floor(pos.z));
+  const now = () => bot.blockAt(cell);
+  const wanted = () => isOpen(now()) === (want === 'open');
+  if (!isDoor(now())) return { ok: false, reason: 'not_a_door', block: now()?.name };
+  const answer = () => ({ ok: true, door: now().name, open: isOpen(now()) });
+  if (wanted()) return answer();
+  if (!byHand(now())) return { ok: false, reason: 'needs_redstone', door: now().name };
+  const middle = cell.offset(0.5, 0.5, 0.5);
+  const distance = bot.entity.position.offset(0, 1.62, 0).distanceTo(middle);
+  if (distance > 4.5) return { ok: false, reason: 'too_far', distance: Number(distance.toFixed(1)) };
+  for (let attempt = 0; attempt < 2 && !wanted(); attempt++) {
+    await bot.lookAt(middle, true);
+    await bot.activateBlock(now());
+    for (let i = 0; i < 12 && isDoor(now()) && !wanted(); i++) await bot.waitForTicks(1);
+  }
+  return isDoor(now()) && wanted() ? answer() : { ok: false, reason: 'rejected', door: now()?.name, open: isOpen(now()) };
+}
+module.exports = door;
+
+if (require.main === module) {
+  const [x, y, z, want] = process.argv.slice(2);
+  if (![x, y, z].every((n) => n !== undefined && Number.isFinite(Number(n))) || !['open', 'close'].includes(want)) { console.error('用法: door x y z open|close'); process.exit(2); }
+  const r = await door(bot, { x: Number(x), y: Number(y), z: Number(z) }, want);
+  console.log(JSON.stringify(r));
+  process.exit(r.ok ? 0 : 1);
+}

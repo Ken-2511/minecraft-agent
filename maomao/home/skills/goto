@@ -1,124 +1,144 @@
 #!/usr/bin/env play
-// 走到目标附近。会打开路上关着的木门和栅栏门，过去后随手关上（只关自己开的）；不踩坏耕地。
+// 照着路线走。自己不找路：路线由 route 规划，写了什么就做什么。
 //
-//   goto x y z [离多近算到，默认 1]
-//   await goto(bot, {x, y, z}, {range: 1, timeoutSec: 30})      第二个参数也可以是 mineflayer-pathfinder 的 goal
+//   route 10 64 5 | goto
+//   goto 回家.path
+//   await goto(bot, 路线)      路线是文字，或者 route() 的结果（没找到路的结果会原样还给你）
 //   → {ok: true, at: {x, y, z}}
-//   → {ok: false, reason: 'no_path' | 'timeout', at: {x, y, z}}
+//   → {ok: false, reason, step: 第几步, line: '走 10 64 5', at, ahead: {feet, head}}
+//       blocked   这一步过不去：路上多了东西，或者写的路本来就走不通
+//       stuck     看着能走，但三秒没有前进
+//       其他      开门、挖没做成，detail 里是原因
+//     ahead 是停下时眼前那一格，脚边和头边各是什么
+//
+// 路线一行一步，# 后面是说明，可以自己写自己改：
+//   走 x y z      直直走到这一格，会跳上一格高的坎，不绕路
+//   开门 x y z    关门 x y z
+//   挖 x y z
+//   跳下 x y z    落到这一格
+const fs = require('fs');
 const { Vec3 } = require('vec3');
-const { Movements, goals } = require('mineflayer-pathfinder');
-const sealedOff = require('./lib/sealed_off');
+const { goals } = require('mineflayer-pathfinder');
+const door = require('./door');
+const { walking, isDoor, isOpen, isShut } = require('./lib/walking');
+const { canSee } = require('./lib/sight');
+const { AIR, formatBlock, fromWorld } = require('./lib/blocks');
 
-const isDoor = (b) => Boolean(b) && /(_door|_fence_gate)$/.test(b.name) && !b.name.endsWith('trapdoor');
-const isOpen = (b) => isDoor(b) && String(b.getProperties().open) === 'true';
-const isClosedByHand = (b) => isDoor(b) && b.name !== 'iron_door' && !isOpen(b);
-const same = (a, b) => a.x === b.x && a.y === b.y && a.z === b.z;
+const STUCK_MS = 3000;
+const BLOCKED_MS = 800; // 已经知道过不去，走到跟前站稳就停
+const WALKS = ['走', '跳下'];
+const WORDS = [...WALKS, '开门', '关门', '挖'];
 
-function makeMovements(bot, stuckDoors) {
-  const m = new Movements(bot);
-  m.canDig = false;
-  m.allow1by1towers = false;
-  m.scafoldingBlocks = [];
-  m.blocksToAvoid.add(bot.registry.blocksByName.lily_pad.id); // 站在荷叶上会卡住
-  const passable = (b) => isOpen(b) || (isClosedByHand(b) && !stuckDoors.some((d) => d.x === b.position.x && d.z === b.position.z));
-  const nameAt = (x, y, z) => bot.blockAt(new Vec3(x, y, z), false)?.name;
+function parse(text) {
+  const steps = [];
+  text.split('\n').forEach((raw, i) => {
+    const line = raw.replace(/#.*/, '').trim();
+    if (!line) return;
+    const [word, ...nums] = line.split(/\s+/);
+    const [x, y, z] = nums.map(Number);
+    if (!WORDS.includes(word) || nums.length !== 3 || ![x, y, z].every(Number.isInteger)) throw new Error(`路线第 ${i + 1} 行看不懂：${raw}\n一行一步，写成 走/跳下/开门/关门/挖 x y z`);
+    steps.push({ do: word, x, y, z });
+  });
+  return steps;
+}
 
-  // 关着的门也当成能走的路，走到跟前再开
-  const getBlock = m.getBlock.bind(m);
-  m.getBlock = (pos, dx, dy, dz) => {
-    const b = getBlock(pos, dx, dy, dz);
-    if (isDoor(b) && passable(b)) {
-      b.safe = true;
-      b.physical = false;
-      b.height = pos.y + dy;
-    }
-    return b;
-  };
-  m.exclusionAreasStep.push((b) => (isClosedByHand(b) ? 2 : 0)); // 绕一点点路好过开门
+const facts = (b) => (!b ? '还没加载' : AIR.test(b.name) ? 'air' : formatBlock(fromWorld(b)));
 
-  // 跳到耕地上会把它踩回泥土：不往耕地上跳，也不从耕地起跳；田里的水坑进去了只能跳出来，所以也躲开
-  const parkour = m.getMoveParkourForward.bind(m);
-  m.getMoveParkourForward = (node, dir, neighbors) => {
-    if (nameAt(node.x, node.y - 1, node.z) === 'farmland') return;
-    const found = [];
-    parkour(node, dir, found);
-    neighbors.push(...found.filter((n) => nameAt(n.x, n.y - 1, n.z) !== 'farmland'));
-  };
-  m.exclusionAreasStep.push((b) => (b.name === 'water'
-    && [[1, 0], [-1, 0], [0, 1], [0, -1]].some(([dx, dz]) => nameAt(b.position.x + dx, b.position.y, b.position.z + dz) === 'farmland') ? 30 : 0));
-  m.passable = passable;
-  return m;
+// 眼前那一格：朝要去的方向看
+function lookAhead(bot, to) {
+  const me = bot.entity.position;
+  const cell = me.floored();
+  const [dx, dz] = [to.x + 0.5 - me.x, to.z + 0.5 - me.z];
+  const far = Math.max(Math.abs(dx), Math.abs(dz));
+  const way = far < 0.5 ? new Vec3(0, 0, 0) : new Vec3(Math.round(dx / far), 0, Math.round(dz / far));
+  const next = cell.plus(way);
+  const here = bot.blockAt(cell);
+  const who = Object.values(bot.entities).find((e) => e !== bot.entity && e.type !== 'other' && e.name !== 'item' && e.position.distanceTo(next.offset(0.5, 0, 0.5)) < 0.9);
+  return { x: next.x, y: next.y, z: next.z, feet: facts(bot.blockAt(next)), head: facts(bot.blockAt(next.offset(0, 1, 0))), ...(isShut(here) ? { standing_in: facts(here) } : {}), ...(who ? { entity: who.username || who.name } : {}) };
 }
 
 // pathfinder 会把经过门的路径点抬高一格，这里放回门洞正中（开着的门板占着一边，就取剩下那边的中间）
-function fixDoorWaypoints(bot, path, passable) {
+function fixDoorWaypoints(bot, path) {
   for (const node of path) {
     for (const y of [Math.floor(node.y) - 1, Math.floor(node.y)]) {
-      const door = bot.blockAt(new Vec3(Math.floor(node.x), y, Math.floor(node.z)));
-      if (!isDoor(door) || !passable(door)) continue;
+      const b = bot.blockAt(new Vec3(Math.floor(node.x), y, Math.floor(node.z)));
+      if (!isOpen(b)) continue;
       let [ox, oz] = [0.5, 0.5];
-      const s = isOpen(door) ? door.shapes[0] : null;
+      const s = b.shapes[0];
       if (s && s[3] - s[0] < 0.5) ox = s[0] < 0.5 ? (s[3] + 1) / 2 : s[0] / 2;
       else if (s && s[5] - s[2] < 0.5) oz = s[2] < 0.5 ? (s[5] + 1) / 2 : s[2] / 2;
-      node.x = door.position.x + ox;
+      node.x = b.position.x + ox;
       node.y = y;
-      node.z = door.position.z + oz;
+      node.z = b.position.z + oz;
       break;
     }
   }
 }
 
-// 人在门的哪一侧：门洞朝着 facing 的方向通行，正负号就是两侧
-function sideOf(bot, door, pos) {
-  const p = bot.entity.position;
-  return /north|south/.test(door.getProperties().facing) ? p.z - pos.z - 0.5 : p.x - pos.x - 0.5;
+// 离这条折线多远，走到了折线的多长处。只在 from 前后找：盘旋楼梯的上下几圈离得很近，会认错
+function along(points, p, from = null) {
+  let best = { off: Infinity, done: 0 };
+  let before = 0;
+  for (let i = 1; i < points.length; i++) {
+    const [a, b] = [points[i - 1], points[i]];
+    const [dx, dy, dz] = [b.x - a.x, b.y - a.y, b.z - a.z];
+    const length = Math.hypot(dx, dy, dz);
+    const t = length ? Math.max(0, Math.min(1, ((p.x - a.x) * dx + (p.y - a.y) * dy + (p.z - a.z) * dz) / length ** 2)) : 0;
+    const off = Math.hypot(a.x + dx * t - p.x, a.y + dy * t - p.y, a.z + dz * t - p.z);
+    const near = from === null || Math.abs(before + length * t - from) < 5;
+    if (near && off <= best.off + 0.01) best = { off, done: before + length * t, leg: i - 1 };
+    before += length;
+  }
+  return best;
 }
 
-// 走一段。结果是 'reached'、'no_path'、'timeout'、'passed'（开过的门已经在身后，或者不走它了），或 {door}（前面有关着的门）
-// opened: {pos, side}，刚打开的门和开门时人在哪一侧
-function walkLeg(bot, movements, goal, msLeft, opened) {
-  const flat = (p) => Math.hypot(bot.entity.position.x - p.x - 0.5, bot.entity.position.z - p.z - 0.5);
+// 连着的几步“走”和“跳下”一口气走完，只踩路线经过的格子。→ null 走到了，或 {reason, leg: 停在其中第几步}
+function walk(bot, legs) {
+  const start = bot.entity.position.floored();
+  const centers = [start, ...legs].map((c) => new Vec3(c.x + 0.5, c.y, c.z + 0.5));
+  const landings = new Set(legs.filter((l) => l.do === '跳下').map((l) => `${l.x},${l.z}`));
+  const columns = new Set();
+  for (let i = 1; i < centers.length; i++) {
+    const [a, b] = [centers[i - 1], centers[i]];
+    for (let x = Math.min(a.x, b.x); x <= Math.max(a.x, b.x); x++) {
+      for (let z = Math.min(a.z, b.z); z <= Math.max(a.z, b.z); z++) {
+        if (along([a, b].map((p) => new Vec3(p.x, 0, p.z)), new Vec3(x, 0, z)).off < 0.7) columns.add(`${Math.floor(x)},${Math.floor(z)}`);
+      }
+    }
+  }
+  const movements = walking(bot, { drop: landings.size > 0, only: (n) => columns.has(`${n.x},${n.z}`) });
+  if (landings.size) { // 只在写了“跳下”的地方跳
+    const all = movements.getNeighbors;
+    movements.getNeighbors = (node) => all(node).filter((n) => node.y - n.y < 2 || landings.has(`${n.x},${n.z}`));
+  }
+  const last = legs.at(-1);
+  const goal = new goals.GoalBlock(last.x, last.y, last.z);
+
   return new Promise((resolve) => {
-    let path = []; // 和 pathfinder 用的是同一个数组，path[0] 就是下一步
-    let complete = false; // 还没算完时 pathfinder 会先拿着半截路线走，那种路线说明不了要不要过门
-    let probing = false;
+    let furthest = 0;
+    let movedAt = Date.now();
+    let blocked = false;
     let done = false;
-    const finish = (result) => {
+    const finish = (reason) => {
       if (done) return;
       done = true;
-      clearTimeout(timer);
       for (const [event, fn] of Object.entries(handlers)) bot.removeListener(event, fn);
       bot.pathfinder.setGoal(null);
-      resolve(result);
+      resolve(reason ? { reason, leg: Math.min(along(centers, bot.entity.position, furthest).leg ?? 0, legs.length - 1) } : null);
     };
-    const timer = setTimeout(() => finish('timeout'), msLeft);
     const handlers = {
-      goal_reached: () => finish('reached'),
-      path_reset: () => { path = []; complete = false; },
+      goal_reached: () => finish(null),
       path_update: (r) => {
-        path = r.path;
-        complete = r.status !== 'partial';
-        fixDoorWaypoints(bot, path, movements.passable);
+        fixDoorWaypoints(bot, r.path);
+        blocked = r.status === 'noPath' || r.status === 'timeout';
         // 站在耕地这种不满一格高的方块上时，pathfinder 算出不用走，却不会发 goal_reached
-        if (r.status === 'success' && path.length === 0) finish('reached');
-        else if (r.status === 'noPath') finish('no_path');
-        else if (r.status !== 'success' && !probing) {
-          probing = true;
-          sealedOff(bot, movements, goal, () => done).then((sealed) => { if (sealed) finish('no_path'); });
-        }
+        if (r.status === 'success' && !r.path.length) finish(null);
+        else if (blocked && !r.path.length) finish('blocked'); // 不然就先走到挡路的东西跟前
       },
       physicsTick: () => {
-        if (opened) {
-          const side = sideOf(bot, bot.blockAt(opened.pos), opened.pos);
-          if (Math.sign(side) !== Math.sign(opened.side) && Math.abs(side) > 0.9) return finish('passed');
-        }
-        if (!complete || !path.length) return;
-        const throughDoor = (n) => Math.floor(n.x) === opened.pos.x && Math.floor(n.z) === opened.pos.z;
-        if (opened && flat(opened.pos) > 1.2 && !path.some(throughDoor)) return finish('passed');
-        for (const n of path.slice(0, 2)) {
-          const cell = new Vec3(Math.floor(n.x), Math.floor(n.y), Math.floor(n.z));
-          if (isClosedByHand(bot.blockAt(cell)) && flat(cell) <= 2.2) return finish({ door: cell });
-        }
+        const { done: far } = along(centers, bot.entity.position, furthest);
+        if (far > furthest + 0.3) { furthest = far; movedAt = Date.now(); }
+        else if (Date.now() - movedAt > (blocked ? BLOCKED_MS : STUCK_MS)) finish(blocked ? 'blocked' : 'stuck');
       },
     };
     for (const [event, fn] of Object.entries(handlers)) bot.on(event, fn);
@@ -127,59 +147,62 @@ function walkLeg(bot, movements, goal, msLeft, opened) {
   });
 }
 
-async function setDoor(bot, pos, open) {
-  for (let attempt = 0; attempt < 2; attempt++) {
-    const block = bot.blockAt(pos);
-    if (!isDoor(block)) return false;
-    if (isOpen(block) === open) return true;
-    await bot.lookAt(pos.offset(0.5, 0.5, 0.5), true);
-    await bot.activateBlock(block);
-    for (let i = 0; i < 12 && isOpen(bot.blockAt(pos)) !== open; i++) await bot.waitForTicks(1);
+async function dig(bot, cell) {
+  const block = bot.blockAt(cell);
+  if (AIR.test(block.name)) return null;
+  if (!canSee(bot, bot.entity.position.offset(0, 1.62, 0), block)) return { reason: 'cannot_see', detail: facts(block) };
+  const tool = bot.pathfinder.bestHarvestTool(block);
+  if (tool) await bot.equip(tool, 'hand');
+  try {
+    await bot.dig(block, true);
+  } catch (e) {
+    if (e.name === 'Interrupted') throw e;
+    return { reason: 'dig_failed', detail: e.message };
   }
-  return isOpen(bot.blockAt(pos)) === open;
+  await bot.waitForTicks(2);
+  return bot.blockAt(cell).type === block.type ? { reason: 'dig_failed', detail: facts(bot.blockAt(cell)) } : null;
 }
 
-async function goto(bot, target, { range = 1, timeoutSec = 30 } = {}) {
-  if (typeof target?.isEnd !== 'function' && ![target?.x, target?.y, target?.z].every(Number.isFinite)) {
-    throw new TypeError(`goto 的目标要有 x、y、z 三个数字，收到的是 ${target?.constructor?.name || target} {x: ${target?.x}, y: ${target?.y}, z: ${target?.z}}`);
+async function goto(bot, plan) {
+  if (plan && plan.ok === false) return plan;
+  if (typeof plan !== 'string' && !Array.isArray(plan?.steps)) {
+    throw new TypeError('goto 照着路线走，不收坐标。先规划：await goto(bot, await route(bot, {x, y, z}))，命令行是 route x y z | goto');
   }
-  const goal = typeof target.isEnd === 'function'
-    ? target
-    : new goals.GoalNear(Math.floor(target.x), Math.floor(target.y), Math.floor(target.z), range);
-  const deadline = Date.now() + timeoutSec * 1000;
-  const stuckDoors = [];
-  const movements = makeMovements(bot, stuckDoors);
+  const steps = typeof plan === 'string' ? parse(plan) : plan.steps;
+  const here = () => { const p = bot.entity.position.floored(); return { x: p.x, y: p.y, z: p.z }; };
+  const failed = (i, why) => ({ ok: false, reason: why.reason, step: i + 1, line: `${steps[i].do} ${steps[i].x} ${steps[i].y} ${steps[i].z}`, at: here(), ahead: lookAhead(bot, steps[i]), ...(why.detail ? { detail: why.detail } : {}) });
 
-  let opened = null; // {pos, side}
-  const closeBehind = async () => {
-    const door = opened.pos;
-    opened = null;
-    const p = bot.entity.position;
-    const dist = Math.hypot(p.x - door.x - 0.5, p.z - door.z - 0.5);
-    if (dist > 0.85 && dist < 4) await setDoor(bot, door, false); // 站在门洞里时关不了
-  };
-
-  let result;
-  while (true) {
-    result = Date.now() < deadline ? await walkLeg(bot, movements, goal, deadline - Date.now(), opened) : 'timeout';
-    if (typeof result === 'string' && result !== 'passed') break;
-    if (opened && (result === 'passed' || !same(opened.pos, result.door))) await closeBehind();
-    if (result === 'passed') continue;
-    if (await setDoor(bot, result.door, true)) opened = { pos: result.door, side: sideOf(bot, bot.blockAt(result.door), result.door) };
-    else stuckDoors.push(result.door); // 打不开，当成墙，重新找路
+  for (let i = 0; i < steps.length;) {
+    const s = steps[i];
+    if (WALKS.includes(s.do)) {
+      let end = i;
+      while (end < steps.length && WALKS.includes(steps[end].do)) end++;
+      const why = await walk(bot, steps.slice(i, end));
+      if (why) return failed(i + why.leg, why);
+      i = end;
+      continue;
+    }
+    if (s.do === '挖') {
+      const why = await dig(bot, new Vec3(s.x, s.y, s.z));
+      if (why) return failed(i, why);
+    } else {
+      const r = await door(bot, s, s.do === '开门' ? 'open' : 'close');
+      if (!r.ok) return failed(i, { reason: 'door_failed', detail: r });
+    }
+    i++;
   }
-  if (opened) await closeBehind();
-
-  const p = bot.entity.position.floored();
-  const at = { x: p.x, y: p.y, z: p.z };
-  return result === 'reached' ? { ok: true, at } : { ok: false, reason: result, at };
+  return { ok: true, at: here() };
 }
 module.exports = goto;
 
 if (require.main === module) {
-  const [x, y, z, range = 1] = process.argv.slice(2).map(Number);
-  if (![x, y, z, range].every(Number.isFinite)) { console.error('用法: goto x y z [离多近算到]'); process.exit(2); }
-  const r = await goto(bot, { x, y, z }, { range });
+  const args = process.argv.slice(2);
+  if (args.length > 1) { console.error('用法: goto 路线文件，或者 route x y z | goto'); process.exit(2); }
+  let text = '';
+  if (args[0] && args[0] !== '-') text = fs.readFileSync(args[0], 'utf8');
+  else for await (const chunk of process.stdin) text += chunk; // 管道那头的 route 要用同一个进程找路，不能用 readFileSync 堵着等
+  if (!text.trim()) { console.error('没有收到路线，一步没走'); process.exit(1); }
+  const r = await goto(bot, text);
   console.log(JSON.stringify(r));
   process.exit(r.ok ? 0 : 1);
 }

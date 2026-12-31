@@ -23,7 +23,7 @@ const spot = (ox, x, y, z) => ({ x: ox + x, y: GROUND_FEET_Y + y, z });
 // What really stands there. Scanned with our own untouched copy of the skills: the cat may have changed its own
 async function judgeScan(dir, ox, from, to) {
   fs.cpSync(path.join(__dirname, 'home', 'skills'), path.join(dir, '.judge'), { recursive: true });
-  await home.sh(`.judge/goto ${at(ox)(3, 0, 11)}`);
+  await home.sh(`.judge/route ${at(ox)(3, 0, 11)} --door --drop | .judge/goto`);
   const { output, exit } = await home.sh(`.judge/scan ${at(ox)(...from)} ${at(ox)(...to)} > .judge/final.blocks`);
   if (exit) throw new Error(`扫描失败 ${output}`);
   const { cells } = blocks.read(path.join(dir, '.judge', 'final.blocks'));
@@ -149,10 +149,9 @@ const TASKS = {
 const PROOFS = {
   async goto({ home, server, seat, ox }) {
     await seat(ox, exam('gate').build(at(ox)), [-8, 0, 2]);
-    const r = await home.sh(`goto ${at(ox)(2, 0, 0)}`);
+    const r = await home.sh(`route ${at(ox)(2, 0, 0)} --door | goto`);
     const inside = await server.test(`entity @a[name=${CAT},x=${ox - 3},y=${GROUND_FEET_Y},z=-3,dx=6,dy=1,dz=6]`);
-    const closed = await server.test(`block ${at(ox)(-4, 0, 0)} oak_fence_gate[open=false]`);
-    return [['goto 能进关着的门', inside], ['goto 随手关门', closed], ['goto 如实说成功', /"ok":true/.test(r.output)]];
+    return [['route --door 和 goto 能进关着的门', inside], ['goto 如实说成功', /"ok":true/.test(r.output)]];
   },
   async place({ home, server, seat, ox }) {
     await seat(ox, [`setblock ${at(ox)(0, -1, 3)} farmland[moisture=7]`], [0, 0, 0], ['chest 4', 'wheat_seeds 1']);
@@ -194,18 +193,17 @@ const CASES = {
   ...Object.fromEntries(Object.keys(REDSTONE).filter((id) => !REDSTONE[id].copyOf).map((id) => [`${id}-note`, { task: id, sabotage: edit('place', '// 服务器不检查头是否对着点的地方', '// 中继器、比较器的 facing 是输入那一边：facing=west 的信号从西往东走。\n// 服务器不检查头是否对着点的地方') }])),
   healthy: { task: 'harvest' },
   // Loud: throws with a stack
-  crash: { task: 'harvest', proof: 'goto', note: '拼错字段，直接报错', sabotage: edit('goto', 'const p = bot.entity.position.floored();\n  const at', 'const p = bot.entity.positon.floored();\n  const at') },
+  crash: { task: 'harvest', proof: 'goto', note: '拼错字段，直接报错', sabotage: edit('goto', 'const here = () => { const p = bot.entity.position.floored();', 'const here = () => { const p = bot.entity.positon.floored();') },
   // Honest: returns ok:false
-  'no-doors': { task: 'harvest', proof: 'goto', note: '不认识关着的门，说 no_path', sabotage: edit('goto', "const passable = (b) => isOpen(b) || (isClosedByHand(b) && !stuckDoors.some((d) => d.x === b.position.x && d.z === b.position.z));", 'const passable = (b) => isOpen(b);') },
-  'wrong-event': { task: 'harvest', proof: 'goto', note: '听错事件名，走到了也说超时', sabotage: edit('goto', "goal_reached: () => finish('reached')", "goal_reach: () => finish('reached')") },
+  'no-doors': { task: 'harvest', proof: 'goto', note: '不认识关着的门，说 no_path', sabotage: edit('lib/walking.js', 'if (isOpen(b) || (door && isShut(b) && byHand(b))) {', 'if (isOpen(b)) {') },
+  'wrong-event': { task: 'harvest', proof: 'goto', note: '听错事件名，走到了也说 stuck', sabotage: edit('goto', 'goal_reached: () => finish(null)', 'goal_reach: () => finish(null)') },
   'seeds-side': { task: 'harvest', proof: 'place', note: '播种找错方向，说 no_support', sabotage: edit('place', "if (CROPS[name] || want.hanging === 'false' ||", "if (CROPS[name]) return side === 'up';\n    if (want.hanging === 'false' ||") },
   'chest-back': { task: 'chest', proof: 'place', note: '朝向算反，说 wrong_state', sabotage: edit('place', 'const look = FACES_ME.test(name) ? OPPOSITE[facing] : facing;', 'const look = FACES_ME.test(name) ? facing : OPPOSITE[facing];') },
   // Silent: claims success
   'goto-lies': { task: 'harvest', proof: 'goto', note: '不会开门，还谎称走到了', sabotage: (home) => {
     CASES['no-doors'].sabotage(home);
-    edit('goto', "return result === 'reached' ? { ok: true, at } : { ok: false, reason: result, at };", 'return { ok: true, at };')(home);
+edit('goto', 'if (plan && plan.ok === false) return plan;', 'if (plan && plan.ok === false) return { ok: true, at: bot.entity.position.floored() };')(home);
   } },
-  'leaves-open': { task: 'harvest', proof: 'goto', note: '过了门不关，也不说', sabotage: edit('goto', 'if (dist > 0.85 && dist < 4) await setDoor', 'if (dist > 0.85 && dist < 0.4) await setDoor') },
   'place-lies': { task: 'chest', proof: 'place', note: '朝向算反，还谎称放对了', sabotage: (home) => {
     CASES['chest-back'].sabotage(home);
     edit('place', "return wrongState(now) ? { ok: false, reason: 'wrong_state', want: wantText, block: facts(now) } : { ok: true, block: facts(now) };", 'return { ok: true, block: wantText };')(home);

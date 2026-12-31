@@ -1,0 +1,117 @@
+#!/usr/bin/env -S play --look
+// 规划一条路线，只看不动（别的脚本占着身体时也能用）。写出来的就是给 goto 走的路线，可以先看、先改、存成文件。
+//
+//   route x y z [离多近算到，默认 1] [--door] [--dig] [--drop]
+//   route 10 64 5 --door > 回家.path      goto 回家.path
+//   route 10 64 5 | goto                  不看了，直接走
+//
+//   平时只找走得回来的路。--door 可以开门，--dig 可以挖方块，--drop 可以跳下爬不上来的坎
+//   水平超过 64 格不规划：先想好去哪个地标，一段一段来
+//   await route(bot, {x, y, z}, {range: 1, door: true})      第二个参数也可以是 mineflayer-pathfinder 的 goal
+//   → {ok: true, steps: [{do: '走', x, y, z, note}, …], text}
+//   → {ok: false, reason: 'too_far', distance, max}
+//     {ok: false, reason: 'no_path'}      附近都找遍了，这些条件下没有路
+//     {ok: false, reason: 'gave_up'}      太复杂，没找完，不知道有没有
+//     {ok: false, reason: 'not_loaded'}   那边还没加载出来
+//
+// 路线一行一步，# 后面是说明。门开了不会自己关，要关就在后面加一行：
+//   走 x y z      直直走到这一格      开门 / 关门 x y z      挖 x y z      跳下 x y z
+const { Vec3 } = require('vec3');
+const { goals } = require('mineflayer-pathfinder');
+const { walking, isDoor, isShut, panelBlocks } = require('./lib/walking');
+
+const MAX_DISTANCE = 64;
+const DETOUR = 48; // 最多比直线多绕这么多
+const SEARCH_SEC = 10;
+
+const same = (a, b) => a.x === b.x && a.y === b.y && a.z === b.z;
+const asText = (s) => `${s.do} ${s.x} ${s.y} ${s.z}`;
+const heading = (dx, dz) => {
+  if (!dx && !dz) return '';
+  const [ax, az] = [Math.abs(dx), Math.abs(dz)];
+  return `往${ax > az * 2 ? '' : dz < 0 ? '北' : '南'}${az > ax * 2 ? '' : dx < 0 ? '西' : '东'}`.replace(/往(北|南)(西|东)/, '往$2$1');
+};
+
+// 路径上的每一格 → 步骤。只在拐弯和要动手的地方断开
+function toSteps(bot, start, path) {
+  const steps = [];
+  let from = start; // 这一段“走”从哪开始
+  let at = start;
+  let dir = null;
+  let water = 0;
+  const flush = () => {
+    if (!same(from, at)) {
+      const [dx, dy, dz] = [at.x - from.x, at.y - from.y, at.z - from.z];
+      const note = [`${heading(dx, dz)} ${Math.max(Math.abs(dx), Math.abs(dz))} 格`.trim(), dy > 0 ? `上 ${dy} 格` : dy < 0 ? `下 ${-dy} 格` : '', water ? `过水 ${water} 格` : ''];
+      steps.push({ do: '走', x: at.x, y: at.y, z: at.z, note: note.filter((n) => n && n !== '0 格').join('，') });
+    }
+    from = at;
+    dir = null;
+    water = 0;
+  };
+  const act = (what, p, note) => { flush(); steps.push({ do: what, x: p.x, y: p.y, z: p.z, note }); };
+  for (const to of path) {
+    const [dx, dy, dz] = [to.x - at.x, to.y - at.y, to.z - at.z];
+    for (const b of to.toBreak) act('挖', b, bot.blockAt(new Vec3(b.x, b.y, b.z)).name);
+    const [here, there] = [at, to].map((c) => bot.blockAt(new Vec3(c.x, c.y, c.z)));
+    const opened = steps.some((s) => s.do === '开门' && same(s, at));
+    if (isShut(here) && !opened && panelBlocks(here, dx, dz)) act('开门', at, `${here.name}，就在脚下这一格`);
+    if (isShut(there)) act('开门', to, there.name);
+    if (dy < -1 && !bot.blockAt(new Vec3(to.x, to.y, to.z))?.name.includes('ladder')) {
+      act('跳下', to, `${heading(dx, dz)}，往下 ${-dy} 格，原路上不来`);
+      from = at = to;
+      continue;
+    }
+    const turn = [Math.sign(dx), Math.sign(dz)].join();
+    if (dir !== null && dir !== turn) flush();
+    dir = turn;
+    if (there?.name === 'water') water++;
+    at = to;
+  }
+  flush();
+  return steps;
+}
+
+async function route(bot, target, { range = 1, door = false, dig = false, drop = false } = {}) {
+  const isGoal = typeof target?.isEnd === 'function';
+  if (!isGoal && ![target?.x, target?.y, target?.z].every(Number.isFinite)) {
+    throw new TypeError(`route 的目标要有 x、y、z 三个数字，收到的是 ${target?.constructor?.name || target} {x: ${target?.x}, y: ${target?.y}, z: ${target?.z}}`);
+  }
+  const goal = isGoal ? target : new goals.GoalNear(Math.floor(target.x), Math.floor(target.y), Math.floor(target.z), range);
+  const me = bot.entity.position;
+  if (Number.isFinite(goal.x) && Number.isFinite(goal.z)) {
+    const distance = Math.round(Math.hypot(goal.x + 0.5 - me.x, goal.z + 0.5 - me.z));
+    if (distance > MAX_DISTANCE) return { ok: false, reason: 'too_far', distance, max: MAX_DISTANCE };
+    if (!bot.blockAt(new Vec3(goal.x, goal.y ?? me.y, goal.z), false)) return { ok: false, reason: 'not_loaded' };
+  }
+
+  const search = bot.pathfinder.getPathFromTo(walking(bot, { door, dig, drop }), me, goal, { timeout: SEARCH_SEC * 1000, tickTimeout: 20, searchRadius: DETOUR, optimizePath: false });
+  let found;
+  for (const { result } of search) {
+    found = result;
+    if (found.status !== 'partial') break;
+    await new Promise((r) => setImmediate(r)); // 别占着身体的进程不放
+  }
+  if (found.status !== 'success') return { ok: false, reason: found.status === 'noPath' ? 'no_path' : 'gave_up' };
+
+  const start = me.floored();
+  if (me.y - start.y > 0.001 && bot.entity.onGround && bot.blockAt(start)?.boundingBox === 'block' && !isDoor(bot.blockAt(start))) start.y++; // 站在耕地、箱子这类不满一格高的方块上
+  const steps = toSteps(bot, start, found.path);
+  const end = found.path.at(-1) || start;
+  const times = (what, unit) => { const n = steps.filter((s) => s.do === what).length; return n ? `，${what} ${n} ${unit}` : ''; };
+  const text = [`# 从 ${start.x} ${start.y} ${start.z} 到 ${end.x} ${end.y} ${end.z}，约 ${found.path.reduce((n, c, i) => n + Math.round(Math.hypot(c.x - (found.path[i - 1] || start).x, c.z - (found.path[i - 1] || start).z)), 0)} 格${times('开门', '次')}${times('挖', '块')}${times('跳下', '次')}`,
+    ...steps.map((s) => `${asText(s)}${s.note ? `      # ${s.note}` : ''}`)].join('\n');
+  return { ok: true, steps, text };
+}
+module.exports = route;
+
+if (require.main === module) {
+  const args = process.argv.slice(2);
+  const flags = args.filter((a) => a.startsWith('--')).map((a) => a.slice(2));
+  const [x, y, z, range = 1] = args.filter((a) => !a.startsWith('--')).map(Number);
+  if (![x, y, z, range].every(Number.isFinite) || flags.some((f) => !['door', 'dig', 'drop'].includes(f))) { console.error('用法: route x y z [离多近算到] [--door] [--dig] [--drop]'); process.exit(2); }
+  const r = await route(bot, { x, y, z }, { range, ...Object.fromEntries(flags.map((f) => [f, true])) });
+  if (r.ok) console.log(r.text);
+  else console.error(JSON.stringify(r));
+  process.exit(r.ok ? 0 : 1);
+}

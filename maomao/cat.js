@@ -1,5 +1,5 @@
-// Cats that live in the game: each wakes when it is called by name or spoken to in private, works in its own home,
-// goes back to sleep, remembers. COSTS MONEY while awake.
+// Cats that live in the game: whatever happens to one (somebody speaks, it gets hurt or dies, a command of its ends)
+// wakes it; it works in its own home, goes back to sleep, remembers. COSTS MONEY while awake.
 // Usage: node maomao/cat.js 登录名… [--max-usd 2, each; default no limit]
 //   server address and owner come from .env; the rest from maomao/.run/cats.json: {"登录名": {"nick": "昵称", "kind": "小鲸鱼"}}, kind defaults to 猫猫
 require('dotenv').config({ path: require('path').join(__dirname, '..', '.env'), quiet: true });
@@ -8,7 +8,33 @@ const path = require('path');
 const { Home } = require('./home');
 const { Brain, Budget } = require('./brain');
 
-const EVERYONE = ['大家'];
+// What happens around the body becomes news for the brain. Hits come many a second: those it hasn't seen yet are one piece of news
+function attend(home, brain, log = () => {}) {
+  let harm = null; // { lost, deaths, hp, near }
+  const tell = () => {
+    const { lost, deaths, hp, near } = harm;
+    harm = null;
+    const nearby = near.length && { 附近: near.map((m) => `${m.name} ${m.distance} 格`) };
+    const line = JSON.stringify(deaths ? { 事件: '死亡', 次数: deaths, 已复活: true, ...nearby } : { 事件: '掉血', 掉了: +lost.toFixed(1), 还剩: Math.round(hp), ...nearby });
+    log(line);
+    return line;
+  };
+  home.listen((m) => {
+    if (m.from) {
+      if (m.from === home.name) return;
+      const line = `<${m.from}${m.private ? ' 私聊' : ''}> ${m.text}`;
+      log(line);
+      brain.hear(line);
+      return;
+    }
+    const first = !harm;
+    harm ||= { lost: 0, deaths: 0 };
+    harm.lost += m.lost;
+    harm.deaths += m.died ? 1 : 0;
+    Object.assign(harm, { hp: m.hp, near: m.near });
+    if (first) brain.hear(tell);
+  });
+}
 
 // cats: login name → nickname. folder: where their homes are kept, under .run
 async function bringUp(cats, { gamePort, owner, kinds = {}, folder = '', maxUsd = Infinity, ...rest }) {
@@ -19,26 +45,19 @@ async function bringUp(cats, { gamePort, owner, kinds = {}, folder = '', maxUsd 
     home.share();
   }
   return Promise.all(homes.map(async (home) => {
-    const { name } = home;
-    const log = (line) => console.log(`[${name}] ${line}`);
+    const log = (line) => console.log(`[${home.name}] ${line}`);
     await home.start(homes.filter((h) => h !== home));
     const brain = new Brain(home, {
       budget: new Budget(maxUsd), owner, file: path.join(home.root, 'conversation.json'), say: (text) => home.say(text),
       onStep: (command, result) => log(`$ ${command.replace(/\s+/g, ' ').slice(0, 200)}  → ${result.replace(/\s+/g, ' ').slice(-160)}`), ...rest,
     });
-    const names = [name, cats[name], ...EVERYONE].filter(Boolean).map((n) => n.toLowerCase());
-    home.listen(({ from, text, private: isPrivate }) => {
-      const line = `<${from}${isPrivate ? ' 私聊' : ''}> ${text}`;
-      log(line);
-      const called = isPrivate || names.some((n) => text.toLowerCase().includes(n));
-      brain.hear(line, { wakes: called });
-    });
+    attend(home, brain, log);
     brain.live();
     log('上线了');
     return { home, brain };
   }));
 }
-module.exports = { bringUp };
+module.exports = { bringUp, attend };
 
 if (require.main === module) {
   const i = process.argv.indexOf('--max-usd');

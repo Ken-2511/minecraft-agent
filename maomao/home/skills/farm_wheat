@@ -3,7 +3,7 @@
 //
 //   farm_wheat [半径，默认 16]
 //   → {ripe, harvested, replanted, problems}
-const goto = require('./goto');
+const walkTo = require('./lib/walk_to');
 const place = require('./place');
 
 async function pickUpNear(bot, pos) {
@@ -11,7 +11,7 @@ async function pickUpNear(bot, pos) {
     await bot.waitForTicks(10); // 掉落物要半秒后才能捡
     const drop = bot.nearestEntity((e) => e.name === 'item' && e.position.distanceTo(pos) < 4);
     if (!drop) return;
-    await goto(bot, drop.position, { range: i < 2 ? 1 : 0, timeoutSec: 5 });
+    await walkTo(bot, drop.position, { range: i < 2 ? 1 : 0 });
   }
 }
 
@@ -24,7 +24,7 @@ async function farmWheat(bot, { radius = 16 } = {}) {
   const report = { ripe: ripe.length, harvested: 0, replanted: 0, problems: [] };
   const empty = [];
   for (const pos of ripe) {
-    const walked = await goto(bot, pos, { range: 1 });
+    const walked = await walkTo(bot, pos, { range: 1 });
     if (!walked.ok) {
       report.problems.push({ at: pos, goto: walked });
       continue;

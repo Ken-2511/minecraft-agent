@@ -5,12 +5,13 @@ const path = require('path');
 
 const BASE_URL = (process.env.OPENROUTER_BASE_URL || 'https://openrouter.ai/api/v1').replace(/\/+$/, '');
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const UNDISTURBED_MS = 5000;
 
 const TERMINAL = {
   type: 'function',
   function: {
     name: 'terminal',
-    description: '在你家里执行一条 bash 命令，返回输出和退出码。每次都是新的 shell，从家目录开始。有新消息，或者等够了 wait 秒，会先让你看到，命令在后台继续跑，跑完再把输出给你。',
+    description: '在你家里执行一条 bash 命令，返回输出和退出码。每次都是新的 shell，从家目录开始。有新的事，或者等够了 wait 秒，会先让你看到，命令在后台继续跑，跑完再把输出给你。',
     parameters: {
       type: 'object',
       properties: {
@@ -76,21 +77,20 @@ class Brain {
   constructor(home, { budget, owner = '主人', file, say = () => {}, onStep = () => {}, ask = askModel, maxTokens = 100000 }) {
     Object.assign(this, { home, budget, owner, file, say, onStep, ask, maxTokens });
     this.messages = file && fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, 'utf8')) : [];
-    this.inbox = []; // { text, images, wakes }
+    this.inbox = []; // { text, images }
     this.background = new Set(); // commands still running after the cat looked up from them
     this.bells = new Set();
     const last = this.messages.at(-1);
     if (last && !(last.role === 'assistant' && !last.tool_calls)) this.hear('（你刚才掉线了，现在重新上线。掉线前的事可能没做完）');
   }
 
-  // Something happened. wakes: false = can wait until the cat is awake anyway.
-  hear(text, { wakes = true, images = [] } = {}) {
-    this.inbox.push({ text, images, wakes });
-    if (this.inbox.filter((m) => !m.wakes).length > 20) this.inbox.splice(this.inbox.findIndex((m) => !m.wakes), 1);
-    if (wakes) for (const ring of this.bells) ring();
+  // Something happened. text may be a function, asked when the cat looks
+  hear(text, { images = [] } = {}) {
+    this.inbox.push({ text, images });
+    for (const ring of this.bells) ring();
   }
 
-  get called() { return this.inbox.some((m) => m.wakes); }
+  get news() { return this.inbox.length > 0; }
 
   async until(ok) {
     while (!ok()) {
@@ -110,21 +110,23 @@ class Brain {
   readInbox() {
     const news = this.inbox.splice(0);
     if (!news.length) return;
-    const text = news.map((m) => m.text).join('\n');
+    const text = news.map((m) => (typeof m.text === 'function' ? m.text() : m.text)).join('\n');
     const images = news.flatMap((m) => m.images);
     this.remember({ role: 'user', content: images.length ? [{ type: 'text', text }, ...images.map((url) => ({ type: 'image_url', image_url: { url } }))] : text });
   }
 
-  // Resolves with what the cat should see. Something new, or having waited long enough, makes it look up; the command
-  // goes on, and its end is news again. Nothing is ever stopped halfway behind the cat's back
+  // Resolves with what the cat should see. Something new, or having waited long enough, makes it look up, but not in the
+  // first UNDISTURBED_MS: what it has just thought of deserves a try. The command goes on, and its end is news again.
+  // Nothing is ever stopped halfway behind the cat's back
   async run(command, waitSec) {
     let pid = null;
+    const startedAt = Date.now();
     const job = this.home.sh(command, { timeoutSec: 0, onPid: (n) => { pid = n; } });
     const report = ({ exit, output }) => `${output.trimEnd()}\n[退出码 ${exit}]`;
     let timer;
     const done = await Promise.race([
       job,
-      this.until(() => this.called).then(() => sleep(1500)), // a moment more for quick commands
+      this.until(() => this.news).then(() => sleep(startedAt + UNDISTURBED_MS - Date.now())),
       new Promise((r) => { timer = setTimeout(r, waitSec * 1000); }),
     ]);
     clearTimeout(timer);
@@ -134,11 +136,11 @@ class Brain {
       this.background.delete(job);
       this.hear(`（刚才在后台跑的命令 ${pid} 结束了：${command.replace(/\s+/g, ' ').slice(0, 80)}）\n${report(r)}`, { images: r.images });
     });
-    return { text: `（${this.called ? '有新消息' : `已经等了 ${waitSec} 秒`}。命令还在后台跑，跑完会告诉你。要停掉它：kill ${pid}）`, images: [] };
+    return { text: `（${this.news ? '有新的事' : `已经等了 ${waitSec} 秒`}。命令还在后台跑，跑完会告诉你。要停掉它：kill ${pid}）`, images: [] };
   }
 
-  // From being woken up until the cat has nothing more to run
-  async wake(maxTurns = 200) {
+  // From being woken up until the cat has nothing more to run. maxTurns: only for the lab
+  async wake(maxTurns = Infinity) {
     for (let turn = 1; turn <= maxTurns; turn++) {
       this.readInbox();
       const { message, tokens } = await this.ask([{ role: 'system', content: systemPrompt(this.home, this.owner) }, ...this.messages], this.budget);
@@ -163,7 +165,7 @@ class Brain {
       if (seen.length) results.push({ role: 'user', content: [{ type: 'text', text: '（终端里显示的图片）' }, ...seen.map((url) => ({ type: 'image_url', image_url: { url } }))] });
       if (text || calls.length) this.remember({ role: 'assistant', content: message.content || '', ...(calls.length ? { tool_calls: calls } : {}) }, ...results);
       if (tokens > this.maxTokens) await this.sumUp();
-      if (!calls.length && !this.called) return { answer: text, turns: turn };
+      if (!calls.length && !this.news) return { answer: text, turns: turn };
     }
     return { answer: '', turns: maxTurns, ranOut: true };
   }
@@ -182,11 +184,10 @@ class Brain {
   async live() {
     for (;;) {
       this.awake = false;
-      await this.until(() => this.called);
+      await this.until(() => this.news);
       this.awake = true;
       try {
-        const { ranOut } = await this.wake();
-        if (ranOut) await this.say('这件事我试了很多次还没做完，先停一下，你叫我我再继续。');
+        await this.wake();
       } catch (e) {
         console.error('[brain]', e);
         await this.say(e.overBudget ? `我今天的费用用完了（${e.message}）` : `我的大脑连不上了：${String(e.message).slice(0, 120)}`);
@@ -200,8 +201,8 @@ async function doTask(home, task, { budget, maxTurns = 40, onStep }) {
   const brain = new Brain(home, { budget, onStep });
   brain.hear(task);
   let result = await brain.wake(maxTurns);
-  for (let turns = result.turns; !result.ranOut && (brain.background.size || brain.called); turns = result.turns) { // it is waiting for a command of its own
-    await brain.until(() => brain.called);
+  for (let turns = result.turns; !result.ranOut && (brain.background.size || brain.news); turns = result.turns) { // it is waiting for a command of its own
+    await brain.until(() => brain.news);
     const next = await brain.wake(maxTurns - turns);
     result = { ...next, turns: turns + next.turns };
   }

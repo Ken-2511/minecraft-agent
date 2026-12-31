@@ -5,10 +5,12 @@ const net = require('net');
 const path = require('path');
 
 const USAGE = `用法和 node 一样，只是多了现成的 bot 和 Vec3，最外层可以直接 await:
-  play 脚本.js [参数…]      play -e '代码' [参数…]      play -p '表达式'      play - < 脚本.js`;
+  play 脚本.js [参数…]      play -e '代码' [参数…]      play -p '表达式'      play - < 脚本.js
+  play --look 脚本.js       只看不动，别的脚本占着身体时也能一起跑`;
 
 const argv = process.argv.slice(2);
 const request = { cwd: process.cwd(), pid: process.pid, args: [] };
+if (argv[0] === '--look') { request.look = true; argv.shift(); }
 const first = argv.shift();
 if (first === '--status') request.status = true;
 else if (['-e', '--eval', '-p', '--print'].includes(first)) {

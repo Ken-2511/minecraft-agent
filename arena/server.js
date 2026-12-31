@@ -52,8 +52,8 @@ function preparePaper(players) {
     'enforce-secure-profile=false',
     'white-list=true',
     'enforce-whitelist=true',
-    'level-type=minecraft\\:flat',
-    'generate-structures=false',
+    // ARENA_SEED: a naturally generated world, villages and ruins included, instead of the flat one
+    ...(process.env.ARENA_SEED ? [`level-seed=${process.env.ARENA_SEED}`] : ['level-type=minecraft\\:flat', 'generate-structures=false']),
     'gamemode=spectator', // visitors never get in the way; the runner switches the exam cat to survival
     'difficulty=peaceful',
     'spawn-protection=0',

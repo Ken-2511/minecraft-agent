@@ -41,6 +41,16 @@ bot.on('forcedMove', () => {
   }
 });
 
+// A player has to leave the bed before moving. The library walks off without, and the server goes on taking the body for
+// asleep: it can't lie down again, whatever it does
+bot.once('inject_allowed', () => {
+  const press = bot.setControlState;
+  bot.setControlState = (control, state) => {
+    if (state && bot.isSleeping) bot.wake();
+    press(control, state);
+  };
+});
+
 let current = null; // the running script: { name, startedAt, lease, fail }
 
 function cleanStack(stack) {
@@ -58,36 +68,47 @@ function inventory() {
   return m;
 }
 function inventoryChange(before, after) {
-  return [...new Set([...Object.keys(before), ...Object.keys(after)])]
-    .map((k) => [k, (after[k] || 0) - (before[k] || 0)]).filter(([, d]) => d)
-    .map(([k, d]) => `${k} ${d > 0 ? '+' : ''}${d}`).join(', ');
+  return Object.fromEntries([...new Set([...Object.keys(before), ...Object.keys(after)])]
+    .map((k) => [k, (after[k] || 0) - (before[k] || 0)]).filter(([, d]) => d));
 }
 
-// The prompt: how the body is doing and what happened to it since the previous command
+// The prompt: how the body is doing and, if anything, what happened to it since the previous command
 let sinceLast = null;
 function watchBody() {
-  const events = [];
   let hp = bot.health;
   bot.on('health', () => {
-    if (bot.health < hp) events.push(`受伤 ${(bot.health - hp).toFixed(1)}`);
+    if (bot.health < hp) {
+      sinceLast.lost += hp - bot.health;
+      tellHarm({ lost: hp - bot.health });
+    }
     hp = bot.health;
   });
-  bot.on('death', () => events.push('死亡'));
-  sinceLast = { inventory: inventory(), changes: trackChanges(bot), events };
+  bot.on('death', () => {
+    sinceLast.deaths++;
+    tellHarm({ died: true });
+  });
+  sinceLast = { inventory: inventory(), changes: trackChanges(bot), lost: 0, deaths: 0 };
+}
+const round = (n) => Math.round(n * 10) / 10;
+function clock() {
+  const minutes = Math.floor(((bot.time.timeOfDay / 1000 + 6) % 24) * 60);
+  return [Math.floor(minutes / 60), minutes % 60].map((n) => String(n).padStart(2, '0')).join(':');
 }
 function status() {
-  const p = bot.entity.position;
-  const lines = [`位置 (${p.x.toFixed(1)}, ${p.y.toFixed(1)}, ${p.z.toFixed(1)})  血 ${Math.round(bot.health)} 饱食 ${bot.food}  手持 ${bot.heldItem?.name || '空'}`];
+  const { x, y, z } = bot.entity.position;
   const now = inventory();
   const items = inventoryChange(sinceLast.inventory, now);
-  sinceLast.inventory = now;
-  if (items) lines[0] += `  背包 ${items}`;
-  const events = sinceLast.events.splice(0);
-  if (events.length) lines[0] += `  期间 ${events.join('、')}`;
-  if (current) lines[0] += `  正在跑 ${current.name}（已 ${secs(Date.now() - current.startedAt)} 秒）`;
+  const { lost, deaths } = sinceLast;
   const changed = sinceLast.changes();
-  if (changed.length) lines.push('身边方块的变化:', ...changed.map((l) => `  ${l}`));
-  return `${lines.join('\n')}\n`;
+  Object.assign(sinceLast, { inventory: now, lost: 0, deaths: 0 });
+  return `${JSON.stringify({
+    位置: [x, y, z].map(round), 血: Math.round(bot.health), 饱食: bot.food, 手持: bot.heldItem?.name || null, 时间: clock(), 在睡觉: bot.isSleeping,
+    ...(Object.keys(items).length && { 背包变化: items }),
+    ...(lost && { 掉血: round(lost) }),
+    ...(deaths && { 死亡: deaths }),
+    ...(current && { 正在跑: `${current.name}，已 ${secs(Date.now() - current.startedAt)} 秒` }),
+    ...(changed.length && { 身边方块变化: changed }),
+  })}\n`;
 }
 
 // Put the body at rest, whatever the script left running
@@ -100,8 +121,9 @@ function relax() {
 }
 
 // While a script has the body, others may still look: they get a lease that cannot move it
-async function play({ file, source, code, args, cwd, pid }, send, onStart) {
-  const busy = current?.name;
+// look: the script only wants to look, so it leaves the body to others
+async function play({ file, source, code, args, cwd, pid, look }, send, onStart) {
+  const busy = look ? '--look' : current?.name;
   let over = false;
   const print = (to, data, enc) => { if (!over) send({ to, data, enc }); };
   const complain = (text) => print('err', `${text}\n`);
@@ -170,20 +192,24 @@ async function play({ file, source, code, args, cwd, pid }, send, onStart) {
   return result;
 }
 
-// What others say goes to whoever listens
+// What is said, by this cat too, and what hurts goes to whoever listens
 const ears = new Set();
+function tellHarm({ lost = 0, died = false }) {
+  const near = Object.values(bot.entities).filter((e) => e.type === 'hostile')
+    .map((e) => ({ name: e.name, distance: Math.round(e.position.distanceTo(bot.entity.position)) }))
+    .filter((e) => e.distance <= 16).sort((a, b) => a.distance - b.distance).slice(0, 3);
+  for (const send of ears) send({ lost, died, hp: bot.health, near });
+}
 for (const [event, isPrivate] of [['chat', false], ['whisper', true]]) {
-  bot.on(event, (from, text) => { if (from !== bot.username) for (const send of ears) send({ from, text, private: isPrivate }); });
+  bot.on(event, (from, text) => { for (const send of ears) send({ from, text, private: isPrivate }); });
 }
 
-// The one way to speak, always in public. An hourly allowance for messages that call another companion (naming one wakes
-// it) keeps them from chatting with each other forever; it survives a restart of this process
-const HOURLY = 60;
+// The one way to speak, always in public. Whatever one companion says wakes the others, so an hourly allowance keeps them
+// from chatting with each other forever; it survives a restart of this process
+const HOURLY = 120;
 const HOUR = 3600 * 1000;
 const TOLD = '/run/maomao/told.json';
 const MAX_LENGTH = 200;
-const COMPANIONS = Object.entries(JSON.parse(process.env.CATS || '{}')).filter(([n]) => n !== process.env.CAT_NAME); // [login name, nickname]
-const CALLS = [...COMPANIONS.flat(), ...(COMPANIONS.length ? ['大家'] : [])].map((n) => n.toLowerCase());
 let told = [];
 try { told = JSON.parse(fs.readFileSync(TOLD, 'utf8')); } catch {}
 let nextAt = 0; // the server kicks whoever sends messages in a burst, so they go out a second apart
@@ -192,19 +218,16 @@ async function say(message) {
   const no = (why) => ({ ok: false, said: `没有发出去：${why}` });
   if (!text) return no('没有内容');
   if (text.length > MAX_LENGTH) return no(`这条有 ${text.length} 字，一条最多 ${MAX_LENGTH} 字`);
-  const calling = CALLS.some((n) => text.toLowerCase().includes(n));
   told = told.filter((t) => Date.now() - t < HOUR);
-  if (calling) {
-    if (told.length >= HOURLY) return no(`一小时最多发 ${HOURLY} 条叫到伙伴的话，用完了，${Math.ceil((told[0] + HOUR - Date.now()) / 60000)} 分钟后恢复 1 条。不提伙伴名字的话不受限制`);
-    told.push(Date.now());
-    fs.writeFileSync(TOLD, JSON.stringify(told));
-  }
+  if (told.length >= HOURLY) return no(`一小时最多说 ${HOURLY} 句，用完了，${Math.ceil((told[0] + HOUR - Date.now()) / 60000)} 分钟后恢复 1 句`);
+  told.push(Date.now());
+  fs.writeFileSync(TOLD, JSON.stringify(told));
   const left = HOURLY - told.length;
   const wait = nextAt - Date.now();
   nextAt = Math.max(nextAt, Date.now()) + 1000;
   if (wait > 0) await new Promise((r) => setTimeout(r, wait));
   bot.chat(text.replace(/^\//, './'));
-  return { ok: true, said: calling ? `已发出。这一小时还能发 ${left} 条叫到伙伴的话` : '已发出' };
+  return { ok: true, said: left <= 20 ? `已发出。这一小时还能说 ${left} 句` : '已发出' };
 }
 bot.once('inject_allowed', () => {
   bot.say = async (text) => { const r = await say(text); if (!r.ok) throw new Error(r.said); return r.said; };

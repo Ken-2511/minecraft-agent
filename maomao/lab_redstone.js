@@ -11,13 +11,13 @@ const KIT = ['redstone 64', 'redstone_torch 16', 'repeater 16', 'comparator 8', 
 // Runs inside the home, on our own copy of the skills. argv: JSON steps
 //   ['set', [x,y,z], true]   ['press', [x,y,z]]   ['wait', ticks]   ['read', [[x,y,z], …]]   ['watch', [x,y,z], ticks] → lit per tick
 const PROBE = `
-const goto = require('./goto');
+const walkTo = require('./lib/walk_to');
 const { formatBlock, fromWorld } = require('./lib/blocks');
 const block = (p) => bot.blockAt(new Vec3(...p), false);
 const say = (b) => formatBlock(fromWorld(b));
 async function click(p) {
   const near = new Vec3(...p).offset(0.5, 0.5, 0.5);
-  if (bot.entity.position.offset(0, 1.62, 0).distanceTo(near) > 4) await goto(bot, new Vec3(...p), { range: 2 });
+  if (bot.entity.position.offset(0, 1.62, 0).distanceTo(near) > 4) await walkTo(bot, new Vec3(...p), { range: 2, door: true, drop: true });
   if (bot.heldItem) await bot.unequip('hand').catch(() => {});
   await bot.activateBlock(block(p));
   await bot.waitForTicks(3);

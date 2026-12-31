@@ -154,7 +154,7 @@ class Home {
       '-v', `${this.dir}:${this.home}`, '-v', `${this.run}:/run/maomao`,
       ...others.flatMap((o) => ['-v', `${o.dir}:${o.home}:ro`]), ...(this.shared ? ['-v', `${this.shared}:/srv/maomao.git`] : []),
       '-e', `HOME=${this.home}`, '-e', `PATH=${this.home}/skills:/opt/play:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin`,
-      '-e', `OWNER_NAME=${this.owner}`, '-e', `CATS=${JSON.stringify(this.cats)}`,
+      '-e', `OWNER_NAME=${this.owner}`,
       IMAGE]);
     for (let i = 0; i < 80; i++) {
       if (fs.existsSync(path.join(this.run, 'play.sock'))) return;
@@ -215,10 +215,10 @@ class Home {
   // Speak in the game as the cat
   say(text) { return this._body({ say: text }); }
 
-  // onChat({ from, text, private }) for everything others say, from now on
-  async listen(onChat) {
+  // From now on, onEvent({ from, text, private }) for everything said, by this cat too, and ({ lost, died, hp, near }) when hurt
+  async listen(onEvent) {
     while (!this.stopped) {
-      await this._body({ listen: true }, onChat);
+      await this._body({ listen: true }, onEvent);
       await new Promise((r) => setTimeout(r, 1000)); // the body is logging in again
     }
   }

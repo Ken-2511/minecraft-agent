@@ -7,14 +7,14 @@
 //   → {ok: true, block}
 //   → {ok: false, reason, ...事实}
 //       missing_item 背包里没有      occupied   那一格已经有别的东西     unsupported 这种方块没有这个状态
-//       no_support   可以依附的方块不在（need 是哪几边需要有方块）      no_path / timeout 走不到够得着的地方
+//       no_support   可以依附的方块不在（need 是哪几边需要有方块）      no_path 等  走不到够得着的地方，和 route、goto 的失败一样（隔着门就先自己过去）
 //       rejected     动手了，服务器没接受                               wrong_state 放上了，但状态和要求的不一样
 //
 // 服务器收到的只是“右键点了某个方块的某一面”，新方块出现在那一面外侧。朝向由服务器推算：
 //   箱子、楼梯这类看头朝哪边；火把、原木这类看点的是哪一面；台阶、楼梯的上下看点在面的上半还是下半。
 // 服务器不检查头是否对着点的地方，所以想要什么朝向，点之前把头转过去就行。
 const { Vec3 } = require('vec3');
-const goto = require('./goto');
+const walkTo = require('./lib/walk_to');
 const { canSee } = require('./lib/sight');
 const { AIR, parseBlock, formatBlock, fromWorld } = require('./lib/blocks');
 
@@ -55,7 +55,7 @@ const bodyInside = (feet, cell) => Math.abs(feet.x - cell.x - 0.5) < 0.8 && Math
 async function approach(bot, cell, good) {
   const feet = bot.entity.position;
   if (good(eyeOf(feet), feet)) return null;
-  const walked = await goto(bot, standWhere(cell, good), { timeoutSec: 15 });
+  const walked = await walkTo(bot, standWhere(cell, good));
   return walked.ok ? null : walked;
 }
 
