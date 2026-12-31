@@ -1,97 +1,86 @@
 # minecraft-agent
 
-一个极简、统一的 Minecraft AI 生存搭子，采用 **薄原子内核（Mineflayer）+ 统一 `skills/*.js` 技能库 + CodeAct 沙箱** 架构，通过 **OpenRouter API** 接入任意大模型。
+住在 Minecraft 里的 AI 伙伴。你在游戏里喊它们的名字，它们就醒来帮忙；没事的时候就睡着，不花钱。
 
-- **`src/`（只读薄内核）**：只封装 Mineflayer 底层物理/协议原语（安全寻路与荷叶脱困、`raycast` 挖掘与防弹回、方块放置、合成、箱子、熔炉、吃睡、战斗、钓鱼）和权限隔离沙箱。
-- **`skills/`（统一可进化技能库）**：所有游戏玩法（挖矿/砍树、插火把、盖房子、打猎、引动物、找水、刷种子、种麦、后台守田……）全部是纯 `.js` 脚本，Agent 可读、可改、可 `require('./技能名')` 互相组合，返回纯结构化 JSON 数据。
+每个伙伴都是一名程序员：有自己的名字、身体、记忆，和一个 Linux 的家。它只有一个工具，就是终端；会的一切都是家里的脚本，看得到，也改得了。
 
-## 项目结构
+> 主人：猫猫试试能不能收快一点
+> 猫猫：我摸清了，慢在每株都追掉落物、来回折返补种。正在试直接挖完就地种。
+> （它重写了 `farm_wheat`，把实测结果写进注释，提交到 Git）
 
-```text
-.
-├── src/
-│   ├── bot.js               # 入口：连接服务器、公屏聊天监听、! 快捷指令
-│   ├── agent.js             # 大脑：OpenRouter API + 8 个核心工具（move / run_code / skill_library / memory_note / swarm / sleep / github_issue / ask_advisor）
-│   ├── swarm.js             # 猫猫分身管理：Linux fork 语义召唤分身小猫并发干活
-│   ├── issues.js            # GitHub Issues 自动工单追踪（去重、隐私脱敏、自动抓取故障现场）
-│   ├── advisor.js           # 「请教高人」只读教练（支持 Antigravity CLI `agy -p --mode plan` 或 OpenRouter）
-│   ├── sandbox.js           # 权限隔离沙箱（Node vm）+ 安全 require('./...') + 后台长期任务
-│   ├── controller.js        # 总控：安全寻路（避荷叶、穿开门）、状态感知、持久化小本本
-│   ├── utils.js             # 共享轻量工具（ID 归一化、库存对账、门/敌怪判断、工具取证提取）
-│   └── modules/             # 极薄底层原语（仅协议与物理封装）
-│       ├── navigation.js    # 寻路、荷叶脱困、地标管理
-│       ├── interaction.js   # raycast 挖掘、放方块、拾取掉落物、合成
-│       ├── storage.js       # 丢物品、箱子、熔炉、吃睡
-│       └── combat.js        # 装备武器、攻击、贴身护卫、钓鱼
-├── skills/                  # 统一 JS 技能库（Agent 可读、可改、可互相 require）
-│   ├── map2d.js
-│   ├── mine_blocks.js
-│   ├── place_torches.js
-│   ├── place_batch.js
-│   ├── build_shelter.js
-│   ├── hunt_animals.js
-│   ├── lure_animals.js
-│   ├── find_nearest_water.js
-│   ├── gather_wheat_seeds.js
-│   ├── farm_wheat_near_water.js
-│   └── guard_wheat_farm.js
-├── package.json
-└── .env.example
+## 它是怎么工作的
+
+```
+等事情发生            ← 睡着，不花钱
+有人叫它的名字
+    想一想 → 在终端里跑命令 → 看结果 → 再想……
+    没有要跑的命令了 → 回去睡
 ```
 
-## 核心特性
+- **一段对话一直接着。** 重启也记得，太长了就自己写总结，主人的原话会留着。
+- **命令不会半路被杀。** 有新消息或者等久了，命令转到后台继续跑，它先抬头看一眼，自己决定继续还是停。
+- **`play` 是带身体的 node。** 脚本里多了现成的 [Mineflayer](https://github.com/PrismarineJS/mineflayer) `bot`，其他用法和 node 一样。出错或被打断时给出调用栈。
+- **技能就是普通命令**，放在 `skills/` 里：`goto`、`place`、`farm_wheat`、`scan`、`check`、`view`。
+- **世界和图纸用同一种文本文件**，一行一个方块。`scan` 把世界抄成文件，`check` 对比图纸和世界，`view` 画成逐层图或照片。
+- **每条命令之后**都显示位置、血量，以及背包和身边方块的变化。
 
-- **极简 8 工具 + CodeAct**：大脑面对 8 个核心工具（`move`、`run_code`、`skill_library`、`memory_note`、`swarm`、`sleep`、`github_issue`、`ask_advisor`），支持主动休眠（最长 55 分钟、消息毫秒级唤醒）、5 秒自动续行心跳、遇到框架 Bug 自动去重提报 GitHub Issues，以及卡住时呼叫只读「老手高人」（`agy -p --mode plan`）翻源码出谋划策。
-- **Linux `fork()` 分身协作**：遇到并行大工程或多项任务时，主猫猫按需 `swarm(fork)` 召唤 `MaoMao1~MaoMao10` 分身小猫——分身继承主猫当前完整记忆与 `session_id`（首轮即复用热 KV 缓存），并发独立干活并在完工后自动汇报，主猫可随时 `tell` 中途调度或 `dismiss` 遣散。
-- **技能自由组合（`require('./...')`）**：技能统一采用带顶部注释的 `.js` 文件，返回纯 JSON 数据，支持技能间通过受限 `require('./技能名')` 复用（如 `farm_wheat_near_water.js` 直接复用 `find_nearest_water.js`）。
-- **轻量权限隔离沙箱**：Agent 生成的代码运行在受控 `vm` 上下文中，屏蔽 `fs` / `process` / `fetch` / `import` / `export`，`require` 严格锁死在 `skills/` 目录内。
-- **后台挂机不阻塞聊天**：`// @longRunning true` 技能在后台本地循环运行（零额外 API 费用），期间可随时聊天和询问进度，发 `!stop` 或派新任务随时打断。
-- **OpenRouter 任意切换模型**：零额外 LLM SDK 依赖，直接原生 `fetch` 对接 OpenRouter（或通过 `OPENROUTER_BASE_URL` 接本地 Ollama），游戏内发 `!model <模型ID>` 随时热切换。
-- **Append-Only 前缀缓存 + 持久化恢复 + 自动压缩**：历史对话与工具记录严格只追加不修改并自动落盘 `history.json`（重启也能无缝续上记忆），配合 `session_id` 粘性路由最大化 OpenRouter 缓存命中率；当 `usage.prompt_tokens` 超过阈值（默认 `100000`）时自动摘要压缩，也支持 `!compact` 手动压缩。
+### 几个伙伴一起
 
-## 快速开始
+- 公屏上提到登录名、昵称或“大家”，或者私聊，才会叫醒它们。谁都可以叫，和主人的话冲突时听主人的。
+- 说话只用 `tell 谁 '…'`，公屏是 `tell all '…'`。每小时最多给主人以外的人发 60 条，免得互相聊个没完。
+- 各有各的家，别人的能看不能改。技能通过公共 Git 仓库分享。
 
-1. 安装依赖（需要 Node.js 18+）：
+### 关在哪里
+
+每个伙伴住在自己的 Docker 容器里：没有网络，系统只读，没有密钥，只有一条通向游戏的通道，而且只能用自己的名字登录。
+
+## 开始
+
+需要 Node.js 22、Docker（能用 `sudo -n docker`），以及一个离线验证的服务器。服务器版本比 Mineflayer 支持的新时，中间放一个 [ViaProxy](https://github.com/ViaVersion/ViaProxy)。
 
 ```bash
 npm install
-```
-
-2. 复制配置模板并填入 `OPENROUTER_API_KEY`、模型名与游戏 ID：
-
-```bash
+sudo docker build -t maomao-home maomao
 cp .env.example .env
 ```
 
-3. 启动（支持离线验证的本地或私服；若服务器版本高于 Mineflayer 原生支持版本，可配合本地 ViaProxy 桥接）：
+`.env` 里要填的：`OPENROUTER_API_KEY`、`OPENROUTER_MODEL`、`OWNER_NAME`（主人的游戏名）、`MC_PORT`（服务器或 ViaProxy 的端口，只连本机）。
 
-```bash
-node src/bot.js
+昵称写在 `maomao/.run/cats.json`，不写就用登录名：
+
+```json
+{ "MaoMao": { "nick": "猫猫" }, "JingJing": { "nick": "鲸鲸", "kind": "小鲸鱼" } }
 ```
 
-## 考场（基础动作自动测试）
-
-`arena/` 会临时开一个独立的平坦测试服，让考生猫用真实的内核、沙箱和技能做题，由服务器判分。不调用大模型，不碰正式服存档。
+把登录名加进服务器白名单，然后：
 
 ```bash
-npm run arena                   # 考全部题目
-npm run arena -- gate harvest   # 只考指定题目
-ARENA_BIND=<本机局域网IP> npm run arena -- --watch   # 观看模式：等主人进服后开考，考完不关服
+node maomao/cat.js MaoMao JingJing
 ```
 
-- 需要本机有同版本 Paper 服务器（默认 `/srv/minecraft-server`，可用 `ARENA_SOURCE_SERVER` 指定）和 `viaproxy/`。
-- 考场默认只监听本机。在同一局域网观看时用 `ARENA_BIND` 指定局域网 IP，再用 Minecraft 连 `<该IP>:25566`；只有白名单里的主人能进。
-- 新题加在 `arena/exams.js`：摆场景、做题、让服务器判分。
+`--max-usd 2` 可以给每个伙伴设费用上限，默认不设。它们的家、记忆和日志都在 `maomao/.run/`，不会提交到仓库。
 
-## 游戏内快捷指令
+## 测试
 
-- `!help`：查看全部快捷指令
-- `!stop`：立刻停止当前动作或后台任务
-- `!status` / `!inv`：查看血量、饱食度、后台任务进度与背包
-- `!skills` / `!run <技能名> [key=val]` / `!forget <技能名>`：管理与运行技能库
-- `!places` / `!save <地名>` / `!go <地名>`：地标记忆与导航
-- `!notes` / `!notes <内容>` / `!notes del <序号或关键词>`：持久化小本本
-- `!swarm [chat [on|off] | dismiss [名字|all]]`：查看在线分身、开关分身 `/msg` 私聊汇报或一键遣散
-- `!model [模型ID]`：查看或游戏内热切换模型
-- `!compact`：手动压缩当前对话历史为前情摘要
-- `!chat` / `!reset`：切换免唤醒对话模式 / 清空短期对话记忆
+测试都在临时开的平坦服务器里进行，不碰正式服。需要本机有一份同版本的 Paper（默认 `/srv/minecraft-server`，可用 `ARENA_SOURCE_SERVER` 指定）和 `viaproxy/`。
+
+```bash
+node maomao/check.js                      # 不用模型：检查容器、技能、主循环、聊天
+node maomao/check.js live cats            # 只查其中几项
+node maomao/lab.js --out r.jsonl --cases cottage,rs-door    # 用真模型做题：盖房子、搭红石（花钱，默认最多 $0.3）
+```
+
+## 目录
+
+```text
+maomao/
+├── cat.js             入口：上线、听聊天、叫醒
+├── brain.js           主循环：想、跑命令、记忆、总结
+├── home.js            容器和通向游戏的通道
+├── inside/            容器里的程序：play、tell、身体进程
+├── home/              新伙伴的家：说明书和初始技能
+├── check.js           检查
+└── lab.js             用真模型做的实验
+arena/                 临时测试服
+src/ skills/ test/     最早的那一版，考场还用到其中一部分；完整的旧说明见 legacy 分支
+```
