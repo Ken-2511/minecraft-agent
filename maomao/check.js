@@ -581,7 +581,7 @@ for (const [x, y, z, b] of ${JSON.stringify(lines)}) {
     fs.rmSync(path.join(__dirname, '.run', folder), { recursive: true, force: true });
     const woken = [];
     const ask = async (m) => { woken.push([/登录名 (\w+)/.exec(m[0].content)[1], m.at(-1).content]); return { tokens: 1, message: { content: '嗯' } }; };
-    const cats = await bringUp({ XiaoJu: '小橘', XiaoHei: '小黑' }, { gamePort: PROXY_PORT, owner: BOSS, folder, ask });
+    const cats = await bringUp({ XiaoJu: '小橘', XiaoHei: '小黑' }, { gamePort: PROXY_PORT, owner: BOSS, folder, ask, dawn: { XiaoHei: false } });
     try {
       const [ju, hei] = cats.map((c) => c.home);
       await sleep(1500);
@@ -596,6 +596,9 @@ for (const [x, y, z, b] of ${JSON.stringify(lines)}) {
       await wakes('别的玩家说话也一样', () => guest.chat('你们好'), 'XiaoHei,XiaoJu');
       await wakes('私聊小黑，只有小黑醒', () => boss.chat('/msg XiaoHei 悄悄话'), 'XiaoHei');
       await wakes('小橘说话，小黑醒，小橘自己不醒', () => ju.sh('say 来帮我'), 'XiaoHei');
+      await wakes('天黑谁都不醒', () => server.run(['time set 14000']), '');
+      await wakes('天亮叫醒小橘，关掉了的小黑接着睡', () => server.run(['time set 23990', 'time set 100']), 'XiaoJu');
+      check('知道是天亮了', /^{"事件":"天亮了","时间":"06:0\d"}$/.test(woken[0]?.[1]), JSON.stringify(woken));
       let r = await ju.sh("say 收完了; say '/kill Boss'; say; echo $?; play -e 'bot.chat(\"hi\")'; play -e 'await bot.say(\"脚本里说的\")'; play -e 'await bot.waitForTicks(60)' & sleep 1; say 边干边说; wait");
       await sleep(1500);
       const all = heard.join('|');

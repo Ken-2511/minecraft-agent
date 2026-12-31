@@ -88,6 +88,13 @@ function watchBody() {
     tellHarm({ died: true });
   });
   sinceLast = { inventory: inventory(), changes: trackChanges(bot), lost: 0, deaths: 0 };
+  // A new day: the clock starts over, by itself or because everybody slept
+  let before = bot.time.timeOfDay;
+  bot.on('time', () => {
+    const now = bot.time.timeOfDay;
+    if (before - now > 6000) for (const send of ears) send({ dawn: clock() });
+    before = now;
+  });
 }
 const round = (n) => Math.round(n * 10) / 10;
 function clock() {
@@ -192,7 +199,7 @@ async function play({ file, source, code, args, cwd, pid, look }, send, onStart)
   return result;
 }
 
-// What is said, by this cat too, and what hurts goes to whoever listens
+// What is said, by this cat too, what hurts and daybreak goes to whoever listens
 const ears = new Set();
 function tellHarm({ lost = 0, died = false }) {
   const near = Object.values(bot.entities).filter((e) => e.type === 'hostile')

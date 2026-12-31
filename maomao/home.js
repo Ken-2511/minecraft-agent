@@ -215,7 +215,8 @@ class Home {
   // Speak in the game as the cat
   say(text) { return this._body({ say: text }); }
 
-  // From now on, onEvent({ from, text, private }) for everything said, by this cat too, and ({ lost, died, hp, near }) when hurt
+  // From now on, onEvent({ from, text, private }) for everything said, by this cat too, ({ lost, died, hp, near })
+  // when hurt, and ({ dawn: '06:00' }) at daybreak
   async listen(onEvent) {
     while (!this.stopped) {
       await this._body({ listen: true }, onEvent);
