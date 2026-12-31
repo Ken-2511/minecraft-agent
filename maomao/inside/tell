@@ -1,0 +1,18 @@
+#!/usr/bin/env node
+// Say something in the game. Works while a script has the body.
+const net = require('net');
+const [to, ...words] = process.argv.slice(2);
+if (!to || !words.length) {
+  console.error("用法: tell 谁 '…'     私聊\n      tell all '…'    公屏，所有人看得到");
+  process.exit(2);
+}
+let buf = '';
+const socket = net.connect('/run/maomao/play.sock', () => socket.write(`${JSON.stringify({ tell: { to, text: words.join(' ') } })}\n`));
+socket.on('data', (d) => { buf += d; });
+socket.on('error', () => {});
+socket.on('close', () => {
+  if (!buf) { console.error('没有送达：bot 不在线，正在重新登录'); process.exit(3); }
+  const { ok, said } = JSON.parse(buf);
+  (ok ? console.log : console.error)(said);
+  process.exit(ok ? 0 : 1);
+});

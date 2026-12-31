@@ -1,6 +1,7 @@
+#!/usr/bin/env play
 // 收割附近所有成熟的小麦，捡起来，并在原地补种。
 //
-//   play skills/farm_wheat.js '{"radius": 16}'
+//   farm_wheat [半径，默认 16]
 //   → {ripe, harvested, replanted, problems}
 const goto = require('./goto');
 const place = require('./place');
@@ -14,7 +15,7 @@ async function pickUpNear(bot, pos) {
   }
 }
 
-module.exports = async function farmWheat(bot, { radius = 16 } = {}) {
+async function farmWheat(bot, { radius = 16 } = {}) {
   const ripe = bot.findBlocks({
     matching: (b) => b.name === 'wheat' && Number(b.getProperties().age) === 7,
     maxDistance: radius,
@@ -35,9 +36,16 @@ module.exports = async function farmWheat(bot, { radius = 16 } = {}) {
   }
   // 收完再种：头几格掉的种子可能不够
   for (const pos of empty) {
-    const sown = await place(bot, pos, 'wheat_seeds');
+    const sown = await place(bot, pos, 'wheat');
     if (sown.ok) report.replanted++;
     else report.problems.push({ at: pos, place: sown });
   }
   return report;
-};
+}
+module.exports = farmWheat;
+
+if (require.main === module) {
+  const r = await farmWheat(bot, { radius: Number(process.argv[2] || 16) });
+  console.log(JSON.stringify(r));
+  process.exit(r.problems.length ? 1 : 0);
+}

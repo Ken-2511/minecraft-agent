@@ -1,0 +1,36 @@
+#!/usr/bin/env play
+// 把世界的一块抄成方块清单（格式见 lib/blocks.js）：一行一个方块，状态全部照抄，空气不写。
+// 只有方块，没有动物、玩家和掉落物；那些在 bot.entities 里。
+//
+//   scan x1 y1 z1 x2 y2 z2 > now.blocks       两个对角，顺序随意
+//   await scan(bot, [x1, y1, z1, x2, y2, z2]) → 一行行的数组
+const { AIR, formatBlock, fromWorld } = require('./lib/blocks');
+
+async function scan(bot, [xa, ya, za, xb, yb, zb]) {
+  const [x1, x2] = [Math.min(xa, xb), Math.max(xa, xb)];
+  const [y1, y2] = [Math.min(ya, yb), Math.max(ya, yb)];
+  const [z1, z2] = [Math.min(za, zb), Math.max(za, zb)];
+  for (let cx = x1 >> 4; cx <= x2 >> 4; cx++) {
+    for (let cz = z1 >> 4; cz <= z2 >> 4; cz++) {
+      if (!bot.world.getColumn(cx, cz)) throw new Error(`x ${cx * 16}..${cx * 16 + 15}, z ${cz * 16}..${cz * 16 + 15} 这个区块没有加载，走近一点再扫`);
+    }
+  }
+  const lines = [`# scan ${x1} ${y1} ${z1} ${x2} ${y2} ${z2}`];
+  for (let y = y1; y <= y2; y++) {
+    for (let z = z1; z <= z2; z++) {
+      for (let x = x1; x <= x2; x++) {
+        const block = bot.blockAt(new Vec3(x, y, z), false);
+        if (block && !AIR.test(block.name)) lines.push(`${x} ${y} ${z} ${formatBlock(fromWorld(block))}`);
+      }
+      if (z % 16 === 0) await new Promise((r) => setImmediate(r));
+    }
+  }
+  return lines;
+}
+module.exports = scan;
+
+if (require.main === module) {
+  const n = process.argv.slice(2).map(Number);
+  if (n.length !== 6 || !n.every(Number.isInteger)) { console.error('用法: scan x1 y1 z1 x2 y2 z2 > now.blocks'); process.exit(2); }
+  console.log((await scan(bot, n)).join('\n'));
+}

@@ -1,30 +1,33 @@
 #!/usr/bin/env node
-// play <脚本.js> [JSON参数] | play -e '<代码>'   选项: -t <秒>
+// Like node, but the script has a body: `bot` and `Vec3` are there, and await works at the top level.
+const fs = require('fs');
 const net = require('net');
+const path = require('path');
+
+const USAGE = `用法和 node 一样，只是多了现成的 bot 和 Vec3，最外层可以直接 await:
+  play 脚本.js [参数…]      play -e '代码' [参数…]      play -p '表达式'      play - < 脚本.js`;
 
 const argv = process.argv.slice(2);
-const request = { timeoutSec: 60, cwd: process.cwd() };
-const rest = [];
-for (let i = 0; i < argv.length; i++) {
-  if (argv[i] === '-t') request.timeoutSec = Number(argv[++i]);
-  else if (argv[i] === '-e') request.code = argv[++i];
-  else rest.push(argv[i]);
+const request = { cwd: process.cwd(), pid: process.pid, args: [] };
+const first = argv.shift();
+if (first === '--status') request.status = true;
+else if (['-e', '--eval', '-p', '--print'].includes(first)) {
+  if (!argv.length) { console.error(USAGE); process.exit(9); }
+  request.code = argv.shift();
+  request.args = argv;
+} else if (first === '-' || (first === undefined && !process.stdin.isTTY)) {
+  request.source = fs.readFileSync(0, 'utf8');
+  if (!request.source.trim()) { console.error(USAGE); process.exit(9); }
+  request.args = argv;
+} else if (first === undefined || ['-h', '--help'].includes(first)) {
+  console.log(USAGE);
+  process.exit(0);
+} else {
+  request.file = path.resolve(first);
+  request.args = argv;
 }
-if (request.code === undefined) request.file = rest.shift();
-if ((!request.file && request.code === undefined) || !(request.timeoutSec > 0)) {
-  console.error("用法: play [-t 秒] 脚本.js [JSON参数]\n      play [-t 秒] -e '代码'");
-  process.exit(2);
-}
-if (rest.length) {
-  try {
-    request.args = JSON.parse(rest[0]);
-  } catch (e) {
-    console.error(`参数不是合法的 JSON: ${rest[0]}\n${e.message}`);
-    process.exit(2);
-  }
-}
-if (request.file && !/^(\.|\/)/.test(request.file)) request.file = `./${request.file}`;
 
+const lastExit = () => { try { return fs.readFileSync('/run/maomao/last-exit', 'utf8'); } catch { return ''; } };
 let tries = 0;
 (function connect() {
   const socket = net.connect('/run/maomao/play.sock');
@@ -38,22 +41,22 @@ let tries = 0;
     buf = lines.pop();
     for (const l of lines) {
       const m = JSON.parse(l);
-      if (m.out) process.stdout.write(m.out);
       if (m.exit !== undefined) exit = m.exit;
+      else (m.to === 'err' ? process.stderr : process.stdout).write(Buffer.from(m.data, m.enc || 'utf8'));
     }
   });
-  for (const s of ['SIGTERM', 'SIGINT']) process.on(s, () => socket.write(`${JSON.stringify({ stop: true })}\n`)); // still print the report
+  process.stdout.on('error', () => { socket.destroy(); process.exit(0); }); // e.g. `… | head`
+  for (const [s, n] of [['SIGTERM', 15], ['SIGINT', 2]]) {
+    process.on(s, () => { request.killed = 128 + n; socket.write(`${JSON.stringify({ stop: true })}\n`); }); // still print where the script was
+  }
   socket.on('error', () => {});
   socket.on('close', () => {
     if (!connected) {
-      if (++tries > 40) { console.error('bot 不在线'); process.exit(3); }
+      if (request.status) return console.error(`bot 不在线，正在重新登录。${lastExit()}`);
+      if (++tries > 40) { console.error(`bot 不在线。${lastExit()}`); process.exit(3); }
       return setTimeout(connect, 500);
     }
-    if (exit === null) {
-      let why = '';
-      try { why = require('fs').readFileSync('/run/maomao/last-exit', 'utf8'); } catch {}
-      console.log(`bot 进程断开了，正在重新登录。${why}`);
-    }
-    process.exitCode = exit ?? 3;
+    if (exit === null) console.error(`bot 进程断开了，正在重新登录。${lastExit()}`);
+    process.exitCode = request.killed || (exit ?? 3);
   });
 })();

@@ -1,4 +1,4 @@
-// What a script changed in the world around the body: plain facts, printed after every play.
+// What changed in the world around the body: plain facts, part of the prompt after every command.
 // Silent mistakes (a gate left open, a chest facing the wrong way) are invisible otherwise.
 const NEARBY = 8;
 const MAX_KINDS = 12;
@@ -16,21 +16,21 @@ function describe(before, after) {
   return diff.length ? `${after.name} ${diff.join(',')}` : null;
 }
 
+// Watches from now on; every call of the returned function reports the net changes since the previous one
 module.exports = function trackChanges(bot) {
-  const cells = new Map(); // position → { before, after }: only the net change counts
-  const onUpdate = (before, after) => {
-    if (!before || !after || after.position.distanceTo(bot.entity.position) > NEARBY) return;
+  let cells = new Map(); // position → { before, after }
+  bot.on('blockUpdate', (before, after) => {
+    if (!before || !after || !bot.entity || after.position.distanceTo(bot.entity.position) > NEARBY) return;
     const key = after.position.toString();
-    cells.set(key, { before: cells.get(key)?.before || before, after });
-  };
-  bot.on('blockUpdate', onUpdate);
+    if (cells.size < 5000 || cells.has(key)) cells.set(key, { before: cells.get(key)?.before || before, after });
+  });
   return () => {
-    bot.removeListener('blockUpdate', onUpdate);
     const kinds = new Map();
     for (const { before, after } of cells.values()) {
       const what = describe(before, after);
       if (what) kinds.set(what, [...(kinds.get(what) || []), after.position]);
     }
+    cells = new Map();
     const lines = [...kinds].map(([what, at]) => {
       const spots = at.slice(0, MAX_SPOTS).map((p) => `(${p.x}, ${p.y}, ${p.z})`).join(' ');
       return `${what}${at.length > 1 ? ` ×${at.length}` : ''}  ${spots}${at.length > MAX_SPOTS ? ' …' : ''}`;

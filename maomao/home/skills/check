@@ -1,0 +1,52 @@
+#!/usr/bin/env play
+// 图纸和世界哪里不一样。图纸写了的才查：写 chest[facing=south] 就只查是不是朝南的箱子，写 chest 就不管朝哪。
+// 图纸范围里没写到的格子应该是空气。
+//
+//   check plan.blocks                和现在的世界比
+//   check plan.blocks now.blocks     和扫描好的文件比
+//
+// 输出和 diff 一样，- 是图纸要的，+ 是实际的。没有差别时返回 0，有差别返回 1：
+//   - 14 64 -29 chest[facing=south]
+//   + 14 64 -29 chest[facing=north,type=single,waterlogged=false]
+const { AIR, parseBlock, read, byPlace } = require('./lib/blocks');
+const scan = require('./scan');
+
+function differs(want, is) {
+  const [a, b] = [parseBlock(want), parseBlock(is)];
+  if (AIR.test(a.name) && AIR.test(b.name)) return false;
+  return a.name !== b.name || Object.entries(a.props).some(([k, v]) => b.props[k] !== v);
+}
+
+// plan、now: Map('x y z' → '方块[状态]')，→ [{pos: [x, y, z], want, is}]，没有的那一边是 'air'
+function check(plan, now) {
+  const out = [];
+  for (const key of new Set([...plan.keys(), ...now.keys()])) {
+    const [want, is] = [plan.get(key) || 'air', now.get(key) || 'air'];
+    if (differs(want, is)) out.push({ pos: key.split(' ').map(Number), want, is });
+  }
+  return out.sort((a, b) => byPlace(a.pos, b.pos));
+}
+module.exports = check;
+
+if (require.main === module) {
+  const [planFile, nowFile] = process.argv.slice(2);
+  if (!planFile) { console.error('用法: check plan.blocks [now.blocks]'); process.exit(2); }
+  const plan = read(planFile);
+  let now;
+  if (nowFile) {
+    const [x1, y1, z1, x2, y2, z2] = plan.range;
+    now = new Map([...read(nowFile).cells].filter(([key]) => {
+      const [x, y, z] = key.split(' ').map(Number);
+      return x >= x1 && x <= x2 && y >= y1 && y <= y2 && z >= z1 && z <= z2;
+    }));
+  } else {
+    now = new Map((await scan(bot, plan.range)).slice(1).map((l) => { const [x, y, z, b] = l.split(' '); return [`${x} ${y} ${z}`, b]; }));
+  }
+  const found = check(plan.cells, now);
+  for (const { pos, want, is } of found) {
+    if (want !== 'air') console.log(`- ${pos.join(' ')} ${want}`);
+    if (is !== 'air') console.log(`+ ${pos.join(' ')} ${is}`);
+  }
+  console.error(found.length ? `${found.length} 格不一样（图纸共 ${plan.cells.size} 格）` : `完全一样（图纸共 ${plan.cells.size} 格）`);
+  process.exit(found.length ? 1 : 0);
+}

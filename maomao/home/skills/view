@@ -1,0 +1,114 @@
+#!/usr/bin/env node
+// 把方块清单画出来看，图纸和扫描都行，不需要去到那里。
+// 图和照片里只有方块，没有动物、玩家和掉落物；那些在 bot.entities 里。
+//
+//   view plan.blocks                    逐层图：每层一张俯视图，一格一个字母，状态不同字母就不同，上北左西
+//   view plan.blocks --top              俯视图：每一格的地面多高、是什么
+//   view plan.blocks --photo out.png    照片，用 imgcat out.png 看。默认一张拼图：四面、屋顶、掀开屋顶
+//        --from x,y,z --look x,y,z      改成从这里往那里拍一张
+//   awk '$2 <= 66' plan.blocks | view -      只看一部分
+const fs = require('fs');
+const { read } = require('./lib/blocks');
+
+const LETTERS = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789';
+const nameOf = (text) => text.replace(/\[.*/, '');
+function lettersFor() {
+  const legend = new Map([['air', '.']]);
+  return { legend, of(name) { if (!legend.has(name)) legend.set(name, LETTERS[legend.size - 1] || '?'); return legend.get(name); } };
+}
+const legendLine = (legend) => `图例:\n${[...legend].map(([n, l]) => `  ${l} = ${n}`).join('\n')}`;
+
+function layers({ cells, range: [x1, y1, z1, x2, y2, z2] }) {
+  const letters = lettersFor();
+  const out = [];
+  let before = null;
+  for (let y = y1; y <= y2; y++) {
+    const rows = [];
+    for (let z = z1; z <= z2; z++) {
+      let row = '';
+      for (let x = x1; x <= x2; x++) row += letters.of(cells.get(`${x} ${y} ${z}`) || 'air');
+      rows.push(`  z=${String(z).padEnd(6)}${row}`);
+    }
+    const text = rows.join('\n');
+    out.push(text === before ? `y=${y}  和下面一层一样` : `y=${y}\n${rows.every((r) => /=\S+\s+\.+$/.test(r)) ? '  全是空气' : text}`);
+    before = text;
+  }
+  return [`每行从左到右 x=${x1}…${x2}`, legendLine(letters.legend), ...out].join('\n');
+}
+
+function top({ cells, range: [x1, y1, z1, x2, y2, z2] }) {
+  const letters = lettersFor();
+  const high = []; const what = [];
+  for (let z = z1; z <= z2; z++) {
+    let h = ''; let w = '';
+    for (let x = x1; x <= x2; x++) {
+      let y = y2;
+      while (y >= y1 && !cells.has(`${x} ${y} ${z}`)) y--;
+      h += y < y1 ? ' .' : String(y - y1).padStart(2);
+      w += y < y1 ? '.' : letters.of(nameOf(cells.get(`${x} ${y} ${z}`)));
+    }
+    high.push(`  z=${String(z).padEnd(6)}${h}`); what.push(`  z=${String(z).padEnd(6)}${w}`);
+  }
+  return [`每行从左到右 x=${x1}…${x2}`, `最高的方块，比 y=${y1} 高几格:`, ...high, '最高的方块是什么:', legendLine(letters.legend), ...what].join('\n');
+}
+
+function photo({ cells }, file, from, look) {
+  const { Camera } = require('./lib/camera');
+  const { PNG } = require('pngjs');
+  const save = (img) => { const png = new PNG({ width: img.width, height: img.height }); img.data.copy(png.data); fs.writeFileSync(file, PNG.sync.write(png)); };
+  if (from) return save(new Camera(cells).shoot({ from, look }));
+
+  // 对准建筑：先不算地面和树这些天然的东西
+  const NATURAL = /^(grass_block|dirt|coarse_dirt|podzol|farmland|stone|deepslate|sand|gravel|bedrock|water|lava|snow|snow_block|short_grass|tall_grass|fern|.*_leaves)$/;
+  const built = [...cells].filter(([, b]) => !NATURAL.test(nameOf(b)));
+  const at = (built.length ? built : [...cells]).map(([k]) => k.split(' ').map(Number));
+  const lo = [0, 1, 2].map((i) => at.reduce((m, p) => Math.min(m, p[i]), Infinity));
+  const hi = [0, 1, 2].map((i) => at.reduce((m, p) => Math.max(m, p[i]), -Infinity) + 1);
+  const mid = lo.map((v, i) => (v + hi[i]) / 2);
+  const size = lo.map((v, i) => hi[i] - v);
+  const [W, H, FOV] = [480, 360, 60];
+  const halfV = Math.tan((FOV * Math.PI) / 360) * (H / W);
+  const halfH = Math.tan((FOV * Math.PI) / 360);
+  const far = (w, h) => Math.max(w / 2 / halfH, h / 2 / halfV) * 1.2;
+  const cut = Math.floor(mid[1]); // 掀开屋顶：只留下半截
+  const lower = new Map([...cells].filter(([k]) => Number(k.split(' ')[1]) <= cut));
+  const whole = new Camera(cells);
+  const views = [];
+  for (const [name, axis, sign] of [['从南面看', 2, 1], ['从北面看', 2, -1], ['从东面看', 0, 1], ['从西面看', 0, -1]]) {
+    const across = axis === 2 ? size[0] : size[2];
+    const d = size[axis] / 2 + far(across, size[1] + 1);
+    const spot = [...mid];
+    spot[axis] += sign * d;
+    spot[axis === 2 ? 0 : 2] += d * 0.22; // 稍微偏一点，看得出前后
+    spot[1] += d * 0.3;
+    views.push([name, whole, spot, mid]);
+  }
+  const above = (camera, y, tilt) => [camera, [mid[0], y + far(size[0], size[2]), mid[2] + tilt], [mid[0], y, mid[2]]];
+  views.push(['从上往下看，画面上方是北', ...above(whole, hi[1], 0)], [`掀开 y=${cut} 以上`, ...above(new Camera(lower), cut + 1, far(size[0], size[2]) * 0.45)]);
+  const sheet = { width: W * 3, height: H * 2, data: Buffer.alloc(W * 3 * H * 2 * 4) };
+  views.forEach(([, camera, spot, target], n) => {
+    const img = camera.shoot({ from: spot, look: target, width: W, height: H, fov: FOV });
+    const [ox, oy] = [(n % 3) * W, Math.floor(n / 3) * H];
+    for (let y = 0; y < H; y++) img.data.copy(sheet.data, ((oy + y) * sheet.width + ox) * 4, y * W * 4, (y + 1) * W * 4);
+  });
+  save(sheet);
+  return `${file}\n上排: ${views.slice(0, 3).map((v) => v[0]).join(' | ')}\n下排: ${views.slice(3).map((v) => v[0]).join(' | ')}`;
+}
+
+module.exports = { layers, top, photo };
+
+if (require.main === module) {
+  const args = process.argv.slice(2);
+  const option = (name) => { const i = args.indexOf(name); return i < 0 ? undefined : args.splice(i, 2)[1]; };
+  const point = (text) => text?.split(',').map(Number);
+  const out = option('--photo');
+  const [from, look] = [point(option('--from')), point(option('--look'))];
+  const wantTop = args.includes('--top') && args.splice(args.indexOf('--top'), 1);
+  if (args.length !== 1 || Boolean(from) !== Boolean(look)) {
+    console.error('用法: view 清单 [--top | --photo out.png [--from x,y,z --look x,y,z]]');
+    process.exit(2);
+  }
+  const list = read(args[0]);
+  const text = out ? photo(list, out, from, look) : wantTop ? top(list) : layers(list);
+  if (text) console.log(text);
+}

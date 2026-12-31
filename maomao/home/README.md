@@ -1,36 +1,61 @@
 # 猫猫的家
 
-这里是一台没有网络的 Linux。家里有一个一直在线的 Minecraft 角色 `bot`，就是你的身体。
-它是原样的 [Mineflayer](node_modules/mineflayer/docs/api.md) bot（Java 版 26.1 协议），已加载 mineflayer-pathfinder。
-源码都在 `node_modules/` 里，可以随便看。
+这里是一台没有网络的 Linux。家里有一个一直在线的 Minecraft 角色，就是你的身体。
 
-## 让身体动起来
+## play：带身体的 node
+
+`play` 的用法和 `node` 一模一样，只是脚本里多了现成的 `bot` 和 `Vec3`，最外层可以直接 `await`：
 
 ```
-play 脚本.js ['JSON 参数']      在 bot 上运行一个脚本
-play -e '代码'                  运行一小段代码，例如 play -e 'bot.entity.position'
-play -t 120 脚本.js             时间上限，默认 60 秒
+play 脚本.js [参数…]
+play -e 'await bot.waitForTicks(20); console.log(bot.health)'
+play -p 'bot.entity.position'
 ```
 
-脚本是普通的 CommonJS 模块，导出一个函数：
+- `bot` 是原样的 [Mineflayer](node_modules/mineflayer/docs/api.md) bot（Java 版 26.1 协议），已加载 mineflayer-pathfinder。源码都在 `node_modules/`，随便看
+- 身体只有一个，一次只能跑一个 `play`
+- 没有时间限制，要限时就用 `timeout 30 play …`。被中断时会说明停在哪一行、在等 bot 的哪个动作；脚本随即失去 `bot`，不会在后台继续动
 
-```js
-const goto = require('./skills/goto');
-module.exports = async (bot, args) => {
-  const r = await goto(bot, { x: 10, y: 64, z: 5 });
-  console.log(r);
-  return bot.entity.position;
-};
+每条命令之后会显示提示符：位置、血量、手持，以及上一条命令以来背包和身边 8 格内方块的变化。
+
+## skills/：你自己的命令
+
+`skills/` 在 PATH 里，每个文件是一条命令，也可以在脚本里 `require('./skills/goto')`。用法写在每个文件开头。都可以改，也可以加新的。
+
+```
+goto 10 64 5                              走过去
+place 14 64 -29 'chest[facing=south]'     让这一格变成它；写 air 就是挖掉
+farm_wheat                                收麦并补种
 ```
 
-- Mineflayer 的坐标参数要用 `Vec3`：`const { Vec3 } = require('vec3')`
-- 参数是 JSON 数组时会展开：`play skills/place.js '[{"x":1,"y":64,"z":2}, "chest"]'`
-- 每次 play 都重新读文件，改完马上生效。`-e` 里也能 `require('./skills/…')`
-- 出错会给出调用栈。超时或命令被终止时，会给出当时停在哪一行、在等 bot 的哪个动作；脚本随即失去 `bot`，不会在后台继续动
-- 一次只能跑一个脚本
-- 跑完会列出位置、血量、背包变化，以及身边 8 格内方块的净变化（跑之前和跑之后不一样的）
+## tell：说话
 
-## 技能
+```
+tell 小黑 '来帮我赶牛'        私聊，只有对方看得到；登录名和昵称都行
+tell all '小黑 过来一下'      公屏，所有人看得到，提到名字的猫猫会醒
+```
 
-`skills/` 是你自己的技能，用法写在每个文件开头。都可以改，也可以加新的。
-这个家是一个 git 仓库。
+别的脚本占着身体时也能用。脚本里写 `await bot.tell('all', '…')`。
+
+## 方块清单：把世界存成文件
+
+一行一个方块，写法和 `/setblock` 一样，空气不写。第一行说明范围。世界和图纸都用这一种格式：
+
+清单、逐层图和照片里都只有方块，没有动物、玩家和掉落物；那些在 `bot.entities` 里。
+
+```
+# scan 12 63 -30 18 68 -24
+12 64 -30 oak_log[axis=y]
+14 64 -29 chest[facing=south]
+```
+
+```
+scan 12 63 -30 18 68 -24 > now.blocks     把世界的一块抄成清单
+check plan.blocks                         图纸和世界哪里不一样（写了的状态才查），一样就返回 0
+view plan.blocks                          画成逐层图；--top 俯视图；--photo out.png 照片
+imgcat out.png                            在终端里看图片
+```
+
+盖东西就像改代码：先 `scan` 现状，复制一份改成图纸（用脚本生成比手写省事），照着盖，再 `check`，直到没有差别。
+
+这个家是一个 git 仓库。公共仓库是 `origin`（/srv/maomao.git），所有猫猫共用：`git push` 分享自己的，`git pull` 拿别人的。别人的家在 /home/ 下，能看不能改。

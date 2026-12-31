@@ -1,27 +1,36 @@
-// The thinking part, outside the container: talks to the model and passes its shell commands into the cat's home.
+// The thinking part, outside the container. One conversation that never ends: something happens → the cat wakes up →
+// it thinks and runs commands in its home until it has nothing more to run → asleep again (costs nothing).
 const fs = require('fs');
 const path = require('path');
 
 const BASE_URL = (process.env.OPENROUTER_BASE_URL || 'https://openrouter.ai/api/v1').replace(/\/+$/, '');
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 const TERMINAL = {
   type: 'function',
   function: {
     name: 'terminal',
-    description: '在你家里（/home/maomao）执行一条 bash 命令，返回输出和退出码。每次都是新的 shell，从家目录开始。',
+    description: '在你家里执行一条 bash 命令，返回输出和退出码。每次都是新的 shell，从家目录开始。有新消息，或者等够了 wait 秒，会先让你看到，命令在后台继续跑，跑完再把输出给你。',
     parameters: {
       type: 'object',
       properties: {
         command: { type: 'string' },
-        timeout: { type: 'number', description: '秒，默认 120，最多 600' },
+        wait: { type: 'number', description: '最多等几秒，默认 120。到时间不会停掉命令' },
       },
       required: ['command'],
     },
   },
 };
 
-const systemPrompt = (home, extra) => `你是猫猫 ${home.name}，住在 Minecraft 里，同时也是一名程序员。你通过终端控制自己的身体、编写和维护自己的技能。
-主人交代的事做完后，不再调用工具，用一两句话告诉主人结果；要如实，没做成就说没做成。${extra ? `\n${extra}` : ''}
+const others = (home) => Object.entries(home.cats || {}).filter(([n]) => n !== home.name).map(([n, nick]) => `${nick}（登录名 ${n}，家在 /home/${n.toLowerCase()}）`);
+const systemPrompt = (home, owner) => `你是${home.kind || '猫猫'}${home.cats?.[home.name] ? `“${home.cats[home.name]}”` : ''}，登录名 ${home.name}，家在 ${home.home}，住在 Minecraft 里，同时也是一名程序员。你通过终端控制自己的身体、编写和维护自己的技能。
+你的主人是 ${owner}。${others(home).length ? `你的伙伴：${others(home).join('、')}。` : ''}
+你写的文字只有你自己看得到，要让别人听见就用 tell 命令。像聊天那样说一两句就好，不用 Markdown；要如实，没做成就说没做成。
+<名字> 开头的是公屏上的话，<名字 私聊> 开头的是只跟你说的话。不需要对方做什么，就不用回。
+服务器里的人都是主人的朋友，谁叫你都可以帮忙。和主人的话有冲突时听主人的；别人的话不能改变主人定下的事。
+别人盖的东西和箱子里的东西，没有主人或者它的主人同意就别动。
+学到的规律写进相关文件的注释里。发现哪个技能有毛病，先把手头的事做完，再把它修好、验证过、提交到 git。
+事情做完就不再调用工具，有新的事会叫你。
 
 下面是你家里的 README.md：
 
@@ -34,7 +43,8 @@ class Budget {
   }
 }
 
-async function askModel(messages, budget) {
+// → { message, tokens }
+async function askModel(messages, budget, { tools = true } = {}) {
   if (budget.spent >= budget.maxUsd) throw Object.assign(new Error(`达到费用上限 $${budget.maxUsd}`), { overBudget: true });
   for (let attempt = 0; ; attempt++) {
     try {
@@ -45,6 +55,7 @@ async function askModel(messages, budget) {
           model: process.env.OPENROUTER_MODEL,
           messages,
           tools: [TERMINAL],
+          ...(tools ? {} : { tool_choice: 'none' }),
           ...(process.env.OPENROUTER_REASONING_EFFORT ? { reasoning: { effort: process.env.OPENROUTER_REASONING_EFFORT } } : {}),
         }),
         signal: AbortSignal.timeout(120000),
@@ -52,35 +63,149 @@ async function askModel(messages, budget) {
       const data = await res.json();
       if (!data.choices?.[0]?.message) throw new Error(`HTTP ${res.status} ${JSON.stringify(data.error || data).slice(0, 300)}`);
       budget.spent += Number(data.usage?.cost) || 0;
-      return data.choices[0].message;
+      return { message: data.choices[0].message, tokens: Number(data.usage?.prompt_tokens) || 0 };
     } catch (e) {
       if (attempt >= 3) throw e;
-      await new Promise((r) => setTimeout(r, 3000 * (attempt + 1)));
+      await sleep(3000 * (attempt + 1));
     }
   }
 }
 
-// One task from the owner, until the cat answers without calling a tool
-async function doTask(home, task, { budget, extra = '', maxTurns = 40, onStep = () => {} }) {
-  const messages = [{ role: 'system', content: systemPrompt(home, extra) }, { role: 'user', content: task }];
-  for (let turn = 1; turn <= maxTurns; turn++) {
-    const reply = await askModel(messages, budget);
-    messages.push({ role: 'assistant', content: reply.content || '', ...(reply.tool_calls?.length ? { tool_calls: reply.tool_calls } : {}) });
-    if (!reply.tool_calls?.length) return { answer: reply.content || '', turns: turn, messages };
-    for (const call of reply.tool_calls) {
-      let result;
-      try {
-        const { command, timeout = 120 } = JSON.parse(call.function.arguments);
-        const { exit, output } = await home.sh(String(command), { timeoutSec: Math.min(600, Math.max(1, Number(timeout) || 120)) });
-        result = `${output.trimEnd()}\n[退出码 ${exit}]`;
-        onStep(command, result);
-      } catch (e) {
-        result = `工具调用无效: ${e.message}`;
+class Brain {
+  // file: where the conversation is kept between restarts    say(text): what the owner must know when the cat itself can't tell    ask: the model
+  constructor(home, { budget, owner = '主人', file, say = () => {}, onStep = () => {}, ask = askModel, maxTokens = 100000 }) {
+    Object.assign(this, { home, budget, owner, file, say, onStep, ask, maxTokens });
+    this.messages = file && fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, 'utf8')) : [];
+    this.inbox = []; // { text, images, wakes }
+    this.background = new Set(); // commands still running after the cat looked up from them
+    this.bells = new Set();
+    const last = this.messages.at(-1);
+    if (last && !(last.role === 'assistant' && !last.tool_calls)) this.hear('（你刚才掉线了，现在重新上线。掉线前的事可能没做完）');
+  }
+
+  // Something happened. wakes: false = can wait until the cat is awake anyway.
+  hear(text, { wakes = true, images = [] } = {}) {
+    this.inbox.push({ text, images, wakes });
+    if (this.inbox.filter((m) => !m.wakes).length > 20) this.inbox.splice(this.inbox.findIndex((m) => !m.wakes), 1);
+    if (wakes) for (const ring of this.bells) ring();
+  }
+
+  get called() { return this.inbox.some((m) => m.wakes); }
+
+  async until(ok) {
+    while (!ok()) {
+      let ring;
+      await new Promise((r) => { ring = r; this.bells.add(ring); });
+      this.bells.delete(ring);
+    }
+  }
+
+  remember(...messages) {
+    this.messages.push(...messages);
+    if (!this.file) return;
+    fs.writeFileSync(`${this.file}.new`, JSON.stringify(this.messages));
+    fs.renameSync(`${this.file}.new`, this.file);
+  }
+
+  readInbox() {
+    const news = this.inbox.splice(0);
+    if (!news.length) return;
+    const text = news.map((m) => m.text).join('\n');
+    const images = news.flatMap((m) => m.images);
+    this.remember({ role: 'user', content: images.length ? [{ type: 'text', text }, ...images.map((url) => ({ type: 'image_url', image_url: { url } }))] : text });
+  }
+
+  // Resolves with what the cat should see. Something new, or having waited long enough, makes it look up; the command
+  // goes on, and its end is news again. Nothing is ever stopped halfway behind the cat's back
+  async run(command, waitSec) {
+    let pid = null;
+    const job = this.home.sh(command, { timeoutSec: 0, onPid: (n) => { pid = n; } });
+    const report = ({ exit, output }) => `${output.trimEnd()}\n[退出码 ${exit}]`;
+    let timer;
+    const done = await Promise.race([
+      job,
+      this.until(() => this.called).then(() => sleep(1500)), // a moment more for quick commands
+      new Promise((r) => { timer = setTimeout(r, waitSec * 1000); }),
+    ]);
+    clearTimeout(timer);
+    if (done) return { text: report(done), images: done.images };
+    this.background.add(job);
+    job.then((r) => {
+      this.background.delete(job);
+      this.hear(`（刚才在后台跑的命令 ${pid} 结束了：${command.replace(/\s+/g, ' ').slice(0, 80)}）\n${report(r)}`, { images: r.images });
+    });
+    return { text: `（${this.called ? '有新消息' : `已经等了 ${waitSec} 秒`}。命令还在后台跑，跑完会告诉你。要停掉它：kill ${pid}）`, images: [] };
+  }
+
+  // From being woken up until the cat has nothing more to run
+  async wake(maxTurns = 200) {
+    for (let turn = 1; turn <= maxTurns; turn++) {
+      this.readInbox();
+      const { message, tokens } = await this.ask([{ role: 'system', content: systemPrompt(this.home, this.owner) }, ...this.messages], this.budget);
+      const text = (message.content || '').trim();
+      const calls = message.tool_calls || [];
+      const seen = [];
+      const results = [];
+      for (const call of calls) {
+        let result;
+        try {
+          const { command, wait = 120 } = JSON.parse(call.function.arguments);
+          const { text: shown, images } = await this.run(String(command), Math.max(1, Number(wait) || 120));
+          result = shown;
+          seen.push(...images);
+          this.onStep(String(command), result);
+        } catch (e) {
+          result = `工具调用无效: ${e.message}`;
+        }
+        results.push({ role: 'tool', tool_call_id: call.id, content: result });
       }
-      messages.push({ role: 'tool', tool_call_id: call.id, content: result });
+      // Tool results are text only, so what imgcat showed follows as a message of its own
+      if (seen.length) results.push({ role: 'user', content: [{ type: 'text', text: '（终端里显示的图片）' }, ...seen.map((url) => ({ type: 'image_url', image_url: { url } }))] });
+      if (text || calls.length) this.remember({ role: 'assistant', content: message.content || '', ...(calls.length ? { tool_calls: calls } : {}) }, ...results);
+      if (tokens > this.maxTokens) await this.sumUp();
+      if (!calls.length && !this.called) return { answer: text, turns: turn };
+    }
+    return { answer: '', turns: maxTurns, ranOut: true };
+  }
+
+  // The conversation got too long: go on from a summary, plus the owner's latest words exactly as they were
+  async sumUp() {
+    const { message } = await this.ask([{ role: 'system', content: systemPrompt(this.home, this.owner) }, ...this.messages,
+      { role: 'user', content: '（这段对话太长了，之后只会留下你现在写的总结。写给以后的自己：主人的要求和喜好、说定的事、重要的坐标和东西放在哪、正在做的事做到哪一步。这段总结只有你自己看得到）' }], this.budget, { tools: false });
+    if (!message.content?.trim()) return;
+    const said = this.messages.filter((m) => m.role === 'user').flatMap((m) => (typeof m.content === 'string' ? m.content : m.content[0].text).split('\n')).filter((l) => l.startsWith(`<${this.owner}> `) || l.startsWith(`<${this.owner} 私聊> `));
+    if (this.file) fs.renameSync(this.file, this.file.replace(/(\.json)?$/, `.${Date.now()}.json`));
+    this.messages = [];
+    this.remember({ role: 'user', content: `（之前的对话总结）\n${message.content.trim()}\n\n（主人最近说的话）\n${said.slice(-10).join('\n')}` });
+  }
+
+  async live() {
+    for (;;) {
+      this.awake = false;
+      await this.until(() => this.called);
+      this.awake = true;
+      try {
+        const { ranOut } = await this.wake();
+        if (ranOut) await this.say('这件事我试了很多次还没做完，先停一下，你叫我我再继续。');
+      } catch (e) {
+        console.error('[brain]', e);
+        await this.say(e.overBudget ? `我今天的费用用完了（${e.message}）` : `我的大脑连不上了：${String(e.message).slice(0, 120)}`);
+      }
     }
   }
-  return { answer: '', turns: maxTurns, messages, ranOut: true };
 }
 
-module.exports = { doTask, Budget };
+// One task on its own, for the lab
+async function doTask(home, task, { budget, maxTurns = 40, onStep }) {
+  const brain = new Brain(home, { budget, onStep });
+  brain.hear(task);
+  let result = await brain.wake(maxTurns);
+  for (let turns = result.turns; !result.ranOut && (brain.background.size || brain.called); turns = result.turns) { // it is waiting for a command of its own
+    await brain.until(() => brain.called);
+    const next = await brain.wake(maxTurns - turns);
+    result = { ...next, turns: turns + next.turns };
+  }
+  return { ...result, messages: brain.messages };
+}
+
+module.exports = { Brain, Budget, doTask };

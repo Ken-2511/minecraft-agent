@@ -12,7 +12,7 @@ session.on('Debugger.scriptParsed', ({ params }) => urls.set(params.scriptId, de
 session.on('Debugger.paused', ({ params }) => {
   const frames = params.callFrames.map((f) => `    at ${f.functionName || '<anonymous>'} (${urls.get(f.location.scriptId)}:${f.location.lineNumber + 1}:${f.location.columnNumber + 1})`);
   parentPort.postMessage(frames.join('\n'));
-  fs.writeFileSync('/run/maomao/frozen', frames.filter((f) => !/\/opt\/|node:/.test(f)).join('\n').replaceAll('/home/maomao/', '')); // in case the process doesn't survive
+  fs.writeFileSync('/run/maomao/frozen', frames.filter((f) => !/\/opt\/|node:/.test(f)).join('\n').replaceAll(`${process.env.HOME}/`, '')); // in case the process doesn't survive
   session.post('Runtime.terminateExecution');
   session.post('Debugger.resume');
   session.post('Debugger.disable');

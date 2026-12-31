@@ -1,7 +1,8 @@
+#!/usr/bin/env play
 // 走到目标附近。会打开路上关着的木门和栅栏门，过去后随手关上（只关自己开的）；不踩坏耕地。
 //
-//   await goto(bot, {x, y, z}, {range: 1, timeoutSec: 30})
-//   第二个参数也可以是带 isEnd/heuristic 的 mineflayer-pathfinder goal
+//   goto x y z [离多近算到，默认 1]
+//   await goto(bot, {x, y, z}, {range: 1, timeoutSec: 30})      第二个参数也可以是 mineflayer-pathfinder 的 goal
 //   → {ok: true, at: {x, y, z}}
 //   → {ok: false, reason: 'no_path' | 'timeout', at: {x, y, z}}
 const { Vec3 } = require('vec3');
@@ -138,7 +139,7 @@ async function setDoor(bot, pos, open) {
   return isOpen(bot.blockAt(pos)) === open;
 }
 
-module.exports = async function goto(bot, target, { range = 1, timeoutSec = 30 } = {}) {
+async function goto(bot, target, { range = 1, timeoutSec = 30 } = {}) {
   const goal = typeof target.isEnd === 'function'
     ? target
     : new goals.GoalNear(Math.floor(target.x), Math.floor(target.y), Math.floor(target.z), range);
@@ -169,4 +170,13 @@ module.exports = async function goto(bot, target, { range = 1, timeoutSec = 30 }
   const p = bot.entity.position.floored();
   const at = { x: p.x, y: p.y, z: p.z };
   return result === 'reached' ? { ok: true, at } : { ok: false, reason: result, at };
-};
+}
+module.exports = goto;
+
+if (require.main === module) {
+  const [x, y, z, range = 1] = process.argv.slice(2).map(Number);
+  if (![x, y, z, range].every(Number.isFinite)) { console.error('用法: goto x y z [离多近算到]'); process.exit(2); }
+  const r = await goto(bot, { x, y, z }, { range });
+  console.log(JSON.stringify(r));
+  process.exit(r.ok ? 0 : 1);
+}
