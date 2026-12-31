@@ -1,5 +1,5 @@
 // Developer check of the home itself, no model involved: isolation, play, stacks on error/timeout/freeze, the gate, and
-// the skills. Usage: node maomao/check.js [platform|node|turn|goto|farm|place|blocks|redstone|live|cats ...]
+// the skills. Usage: node maomao/check.js [platform|node|turn|goto|farm|place|mine|blocks|redstone|live|cats ...]
 const { ArenaServer, PROXY_PORT, sleep } = require('../arena/server');
 const { CAT, GROUND_FEET_Y, WORLD_SETUP, at } = require('../arena/student');
 const { Home } = require('./home');
@@ -173,6 +173,32 @@ play t/evil.js`);
     await scene(ox, build('pit').build(at(ox)), [-8, 0, 0]);
     r = await home.sh(`goto ${target(ox, 0, -2, 0)}`);
     check('goto 能跳进坑里', /"ok":true/.test(r.output), r.output);
+  },
+
+  // Ore inside solid rock: tunnel there, never dig through a wall, pick everything up. And looking while the body is busy
+  async mine() {
+    const ox = 1536;
+    const a = at(ox);
+    const ores = [[-3, 3, 0], [-3, 3, 1], [2, 5, -4], [4, 1, 4], [5, 7, 5]];
+    await scene(ox, [`fill ${a(-7, 0, -7)} ${a(7, 9, 7)} stone`, ...ores.map((c, i) => `setblock ${a(...c)} ${i === 3 ? 'deepslate_iron_ore' : 'iron_ore'}`), `setblock ${a(0, 3, 0)} lava`,
+      `fill ${a(-7, 0, 8)} ${a(7, 9, 8)} oak_planks`], [0, 0, 12], ['iron_pickaxe 1']);
+    let r = await home.sh('mine iron_ore 5', { timeoutSec: 110 });
+    check('mine 挖通道拿到埋在石头里的 5 块铁', r.exit === 0 && /"raw_iron":5/.test(r.output), r.output);
+    let planks = 0;
+    for (let x = -7; x <= 7; x++) for (let y = 0; y < 3; y++) if (await server.test(`block ${a(x, y, 8)} oak_planks`)) planks++;
+    check('mine 不拆木板墙', planks === 45, planks);
+    r = await home.sh('mine iron_ore 1; mine 不存在 1');
+    check('mine 没有矿、名字写错时说清楚', /not_found/.test(r.output) && /没有叫 不存在 的方块/.test(r.output), r.output);
+
+    const oz = 1632;
+    const b = at(oz);
+    await scene(oz, [`fill ${b(-1, 0, 2)} ${b(1, 2, 2)} stone`, `setblock ${b(0, 1, 3)} oak_planks`], [0, 0, 0], ['iron_pickaxe 1', 'iron_axe 1']);
+    r = await home.sh(`place ${b(0, 1, 3)} air`);
+    check('place air 绕到看得见的地方再挖，东西捡得到', r.exit === 0 && await server.test(`entity @a[name=${CAT},x=${oz - 6},y=${GROUND_FEET_Y},z=2,dx=12,dy=3,dz=8]`), r.output);
+    r = await home.sh("play -e 'const goto = require(\"./skills/goto\"); await goto(bot, (async () => ({ x: 1, y: 2, z: 3 }))())'");
+    check('goto 收到空坐标马上报错', r.exit === 1 && /goto 的目标要有[^\n]*Promise/.test(r.output), r.output);
+    r = await home.sh("play -e 'await bot.waitForTicks(60); console.log(\"干完了\")' & sleep 1; play -p 'bot.inventory.items().map((i) => i.name).join()'; play -e 'await bot.look(0, 0)'; play -e 'bot.x = 1'; wait");
+    check('干活时能看背包，不能动，也不打扰原来的脚本', /iron_pickaxe,iron_axe|iron_axe,iron_pickaxe/.test(r.output) && /只能看，不能 bot\.look/.test(r.output) && /不能改 bot\.x/.test(r.output) && /干完了/.test(r.output), r.output);
   },
 
   async farm() {

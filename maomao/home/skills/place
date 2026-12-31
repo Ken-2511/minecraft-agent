@@ -15,6 +15,7 @@
 // 服务器不检查头是否对着点的地方，所以想要什么朝向，点之前把头转过去就行。
 const { Vec3 } = require('vec3');
 const goto = require('./goto');
+const { canSee } = require('./lib/sight');
 const { AIR, parseBlock, formatBlock, fromWorld } = require('./lib/blocks');
 
 const DIRS = {
@@ -88,8 +89,7 @@ async function clear(bot, cell) {
   const block = bot.blockAt(cell);
   if (AIR.test(block.name)) return { ok: true, block: 'air' };
   if (!block.diggable || block.boundingBox === 'empty' && /water|lava/.test(block.name)) return { ok: false, reason: 'unsupported', block: facts(block) };
-  const middle = cell.offset(0.5, 0.5, 0.5);
-  const stuck = await approach(bot, cell, (eye) => eye.distanceTo(middle) <= 4.2);
+  const stuck = await approach(bot, cell, (eye) => canSee(bot, eye, block, 4.2)); // 隔着墙也挖得掉，但掉的东西捡不到
   if (stuck) return stuck;
   const tool = bot.pathfinder.bestHarvestTool(block);
   if (tool) await bot.equip(tool, 'hand');

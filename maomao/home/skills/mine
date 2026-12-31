@@ -1,0 +1,94 @@
+#!/usr/bin/env play
+// 挖矿：找到附近的某种方块，自己挖通道走过去，挖一块捡一块，直到背包里多出这么多。
+//
+//   mine iron_ore 20 [找多远，默认 48]        深板岩里的同种矿也算；没挖过瘾就换个地方再跑一次
+//   await mine(bot, 'iron_ore', 20, {radius: 48})
+//   → {ok: true, got: {raw_iron: 20}, mined: 9}
+//   → {ok: false, reason: 'not_found' | 'unreachable' | 'bad_tool' | 'inventory_full', got, mined, skipped}
+//
+// 服务器只看距离，不管中间有没有石头，所以隔着墙也挖得掉，但东西会掉在墙后面捡不到。这里只挖看得见的。
+// 通道只从天然的石头、泥土里过，不拆木板、圆石、玻璃这些像是人盖的东西；不去挨着岩浆的地方。
+const { Movements, goals } = require('mineflayer-pathfinder');
+const { canSee } = require('./lib/sight');
+
+const NATURAL = /^(stone|granite|diorite|andesite|deepslate|tuff|calcite|dirt|coarse_dirt|rooted_dirt|grass_block|podzol|gravel|sand|red_sand|sandstone|red_sandstone|clay|dripstone_block|pointed_dripstone|netherrack|basalt|blackstone|smooth_basalt|magma_block|end_stone|mud|snow_block|.*_ore|raw_.*_block|.*terracotta)$/;
+
+function tunnelling(bot) {
+  const m = new Movements(bot);
+  m.canDig = true;
+  m.allow1by1towers = false;
+  m.scafoldingBlocks = [];
+  for (const b of bot.registry.blocksArray) if (!NATURAL.test(b.name)) m.blocksCantBreak.add(b.id);
+  return m;
+}
+
+async function walk(bot, movements, goal, seconds) {
+  bot.pathfinder.setMovements(movements);
+  let timer;
+  try {
+    await Promise.race([bot.pathfinder.goto(goal), new Promise((_, no) => { timer = setTimeout(() => no(new Error('timeout')), seconds * 1000); })]);
+    return true;
+  } catch (e) {
+    if (e.name === 'Interrupted') throw e;
+    bot.pathfinder.setGoal(null);
+    await bot.waitForTicks(2);
+    return false;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+const count = (bot) => {
+  const m = {};
+  for (const i of bot.inventory.items()) m[i.name] = (m[i.name] || 0) + i.count;
+  return m;
+};
+
+async function mine(bot, name, amount = 1, { radius = 48 } = {}) {
+  const names = [name, `deepslate_${name}`].filter((n) => bot.registry.blocksByName[n]);
+  if (!names.length) throw new Error(`没有叫 ${name} 的方块`);
+  const ids = names.map((n) => bot.registry.blocksByName[n].id);
+  const drops = new Set(names.flatMap((n) => [n, ...(bot.registry.blocksByName[n].drops || []).map((d) => bot.registry.items[typeof d === 'object' ? (d.drop?.id ?? d.drop) : d]?.name)]).filter(Boolean));
+  const before = count(bot);
+  const got = () => Object.fromEntries([...drops].map((n) => [n, (count(bot)[n] || 0) - (before[n] || 0)]).filter(([, c]) => c > 0));
+  const total = () => Object.values(got()).reduce((a, b) => a + b, 0);
+  const movements = tunnelling(bot);
+  const skipped = [];
+  let mined = 0;
+  const result = (ok, reason) => ({ ok, ...(reason ? { reason } : {}), got: got(), mined, ...(skipped.length ? { skipped: skipped.map((p) => `${p.x} ${p.y} ${p.z}`) } : {}) });
+
+  while (total() < amount) {
+    if (bot.inventory.emptySlotCount() === 0) return result(false, 'inventory_full');
+    const pos = bot.findBlocks({ matching: ids, maxDistance: radius, count: 200 }).find((p) => !skipped.some((s) => s.equals(p)));
+    if (!pos) return result(false, skipped.length ? 'unreachable' : 'not_found');
+    const tool = bot.pathfinder.bestHarvestTool(bot.blockAt(pos));
+    if (!bot.blockAt(pos).canHarvest(tool?.type ?? null)) return result(false, 'bad_tool');
+
+    const inReach = () => canSee(bot, bot.entity.position.offset(0, 1.62, 0), bot.blockAt(pos), 4.2);
+    if (!inReach()) await walk(bot, movements, new goals.GoalGetToBlock(pos.x, pos.y, pos.z), 40);
+    if (!inReach()) { skipped.push(pos); continue; }
+    if (tool) await bot.equip(tool, 'hand');
+    await bot.dig(bot.blockAt(pos), true);
+    if (ids.includes(bot.blockAt(pos)?.type)) { skipped.push(pos); continue; }
+    mined++;
+
+    const had = total();
+    for (let i = 0; i < 4 && total() === had; i++) {
+      await bot.waitForTicks(i ? 5 : 12); // 掉落物半秒后才能捡
+      const drop = bot.nearestEntity((e) => e.name === 'item' && e.position.distanceTo(pos.offset(0.5, 0.5, 0.5)) < 4);
+      if (!drop || total() !== had) break;
+      const p = drop.position.floored();
+      await walk(bot, movements, new goals.GoalNear(p.x, p.y, p.z, i ? 0 : 1), 10);
+    }
+  }
+  return result(true);
+}
+module.exports = mine;
+
+if (require.main === module) {
+  const [name, amount = 1, radius = 48] = process.argv.slice(2);
+  if (!name || !(Number(amount) > 0) || !(Number(radius) > 0)) { console.error('用法: mine 方块名 数量 [找多远]'); process.exit(2); }
+  const r = await mine(bot, name, Number(amount), { radius: Number(radius) });
+  console.log(JSON.stringify(r));
+  process.exit(r.ok ? 0 : 1);
+}

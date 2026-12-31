@@ -13,7 +13,7 @@ play -p 'bot.entity.position'
 ```
 
 - `bot` 是原样的 [Mineflayer](node_modules/mineflayer/docs/api.md) bot（Java 版 26.1 协议），已加载 mineflayer-pathfinder。源码都在 `node_modules/`，随便看
-- 身体只有一个，一次只能跑一个 `play`
+- 身体只有一个，一次只能有一个脚本在动。它跑着的时候，别的 `play` 只能看（背包、位置、方块），不能动
 - 没有时间限制，要限时就用 `timeout 30 play …`。被中断时会说明停在哪一行、在等 bot 的哪个动作；脚本随即失去 `bot`，不会在后台继续动
 
 每条命令之后会显示提示符：位置、血量、手持，以及上一条命令以来背包和身边 8 格内方块的变化。
@@ -25,6 +25,7 @@ play -p 'bot.entity.position'
 ```
 goto 10 64 5                              走过去
 place 14 64 -29 'chest[facing=south]'     让这一格变成它；写 air 就是挖掉
+mine iron_ore 20                          挖通道去找矿，挖一块捡一块
 farm_wheat                                收麦并补种
 ```
 

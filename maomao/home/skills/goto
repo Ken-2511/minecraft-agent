@@ -140,6 +140,9 @@ async function setDoor(bot, pos, open) {
 }
 
 async function goto(bot, target, { range = 1, timeoutSec = 30 } = {}) {
+  if (typeof target?.isEnd !== 'function' && ![target?.x, target?.y, target?.z].every(Number.isFinite)) {
+    throw new TypeError(`goto 的目标要有 x、y、z 三个数字，收到的是 ${target?.constructor?.name || target} {x: ${target?.x}, y: ${target?.y}, z: ${target?.z}}`);
+  }
   const goal = typeof target.isEnd === 'function'
     ? target
     : new goals.GoalNear(Math.floor(target.x), Math.floor(target.y), Math.floor(target.z), range);

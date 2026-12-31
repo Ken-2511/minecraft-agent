@@ -99,7 +99,9 @@ function relax() {
   try { if (bot.currentWindow) bot.closeWindow(bot.currentWindow); } catch {}
 }
 
-async function play({ file, source, code, args, cwd, pid }, send) {
+// While a script has the body, others may still look: they get a lease that cannot move it
+async function play({ file, source, code, args, cwd, pid }, send, onStart) {
+  const busy = current?.name;
   let over = false;
   const print = (to, data, enc) => { if (!over) send({ to, data, enc }); };
   const complain = (text) => print('err', `${text}\n`);
@@ -108,13 +110,15 @@ async function play({ file, source, code, args, cwd, pid }, send) {
   let exit;
   const ended = new Promise((resolve, reject) => { fail = reject; exit = (c) => resolve({ exit: c }); });
   ended.catch(() => {});
-  const lease = createLease(bot, { onCrash: (e) => fail(e) });
-  current = { name: file ? path.basename(file) : 'play', startedAt: Date.now(), lease, fail };
+  const lease = createLease(bot, { onCrash: (e) => fail(e), readOnly: busy });
+  const run = { name: file ? path.basename(file) : 'play', startedAt: Date.now(), lease, fail };
+  if (!busy) current = run;
+  onStart(run);
 
   let result = 0;
   let loader;
   try {
-    process.chdir(cwd);
+    if (!busy) process.chdir(cwd);
     loader = createLoader({
       args, cwd, pid, mainFile: file || (source !== undefined ? '-' : undefined), print, crash: (e) => { if (e?.name !== 'Interrupted') fail(e); },
       exit(c) { exit(Number(c) || 0); throw new Interrupted('process.exit'); },
@@ -156,10 +160,12 @@ async function play({ file, source, code, args, cwd, pid }, send) {
     over = true;
     lease.revoke('脚本已经结束');
     loader?.dispose();
-    relax();
-    process.chdir(HOME);
-    await new Promise((r) => setTimeout(r, 60)); // let the last inventory and block packets arrive
-    current = null;
+    if (!busy) {
+      relax();
+      process.chdir(HOME);
+      await new Promise((r) => setTimeout(r, 60)); // let the last inventory and block packets arrive
+      current = null;
+    }
   }
   return result;
 }
@@ -204,8 +210,8 @@ bot.once('inject_allowed', () => {
   bot.say = async (text) => { const r = await say(text); if (!r.ok) throw new Error(r.said); return r.said; };
 });
 
-function interruptCurrent(why) {
-  current?.fail(Object.assign(new Error(why), { interrupted: true }));
+function interrupt(run, why) {
+  run?.fail(Object.assign(new Error(why), { interrupted: true }));
 }
 
 function serve() {
@@ -215,14 +221,14 @@ function serve() {
     let buf = '';
     let mine = null;
     socket.on('error', () => {});
-    socket.on('close', () => { ears.delete(send); if (mine && current === mine) interruptCurrent('play 命令被终止'); });
+    socket.on('close', () => { ears.delete(send); interrupt(mine, 'play 命令被终止'); });
     socket.on('data', async (d) => {
       buf += d;
       if (!buf.includes('\n')) return;
       const request = JSON.parse(buf.slice(0, buf.indexOf('\n')));
       buf = '';
       if (request.stop) {
-        if (mine && current === mine) interruptCurrent('play 命令被终止');
+        interrupt(mine, 'play 命令被终止');
         return;
       }
       if (request.listen) return ears.add(send);
@@ -235,14 +241,7 @@ function serve() {
         send({ exit: 0 });
         return socket.end();
       }
-      if (current) {
-        send({ to: 'err', data: `bot 正在跑 ${current.name}（已 ${secs(Date.now() - current.startedAt)} 秒），一次只能跑一个\n` });
-        send({ exit: 75 });
-        return socket.end();
-      }
-      const running = play(request, send);
-      mine = current;
-      send({ exit: await running });
+      send({ exit: await play(request, send, (run) => { mine = run; }) });
       socket.end();
     });
   }).listen(SOCKET);

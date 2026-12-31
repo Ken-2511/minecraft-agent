@@ -37,7 +37,8 @@ class Interrupted extends Error {
   }
 }
 
-function createLease(realBot, { onCrash }) {
+// readOnly: names the script that has the body; everything but looking then throws
+function createLease(realBot, { onCrash, readOnly }) {
   const lease = { revoked: null, pending: new Set(), last: null };
   const listeners = []; // { event, handler, wrapped }
   const restores = []; // undo what the script assigned on the real objects
@@ -45,6 +46,9 @@ function createLease(realBot, { onCrash }) {
   const guard = () => { if (lease.revoked) throw new Interrupted(lease.revoked); };
 
   const wrapFunction = (owner, name, label) => {
+    if (readOnly && !READS.has(name) && name !== 'waitForTicks' && name !== 'say') {
+      return () => { throw new Error(`身体正被 ${readOnly} 用着，现在只能看，不能 ${label}`); };
+    }
     if (READS.has(name)) {
       return (...args) => {
         guard();
@@ -111,6 +115,7 @@ function createLease(realBot, { onCrash }) {
       // this lease into the library, which goes on living after the lease is dead.
       set(t, prop, value) {
         guard();
+        if (readOnly) throw new Error(`身体正被 ${readOnly} 用着，现在只能看，不能改 bot.${String(prop)}`);
         if (typeof value === 'function' || typeof t[prop] === 'function') {
           overrides.set(prop, value);
         } else {
